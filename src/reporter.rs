@@ -105,7 +105,7 @@ pub fn print_results_table(results: &[CheckResult], lang: Lang) {
         };
 
         table.add_row(vec![
-            Cell::new(&info.pkg_name),
+            Cell::new(&r.parsed.folder_name),
             Cell::new(&info.current_version),
             Cell::new(&latest_str).set_alignment(CellAlignment::Center),
             status_cell,
@@ -185,6 +185,20 @@ pub fn print_summary(results: &[CheckResult], lang: Lang) {
         outdated.len()
     );
 
+    // Find max tag width for alignment
+    let max_tag_width = outdated
+        .iter()
+        .map(|r| {
+            r.upstream
+                .latest_tag
+                .as_deref()
+                .map(|t| t.len())
+                .unwrap_or(0)
+        })
+        .max()
+        .unwrap_or(0)
+        .min(20);
+
     for r in &outdated {
         let info = &r.upstream;
         let current = &info.current_version;
@@ -192,12 +206,12 @@ pub fn print_summary(results: &[CheckResult], lang: Lang) {
         let tag = info
             .latest_tag
             .as_deref()
-            .map(|t| format!(" [tag: {}]", t))
-            .unwrap_or_default();
+            .map(|t| format!(" [tag: {:<20}]", t))
+            .unwrap_or_else(|| format!(" {:<26}", ""));
         let commit = info
             .latest_commit
             .as_deref()
-            .map(|c| format!(" [commit: {}]", &c[..c.len().min(12)]))
+            .map(|c| format!(" [commit: {}]", &c[..c.len().min(8)]))
             .unwrap_or_default();
         let hash_warn = if info.hash_mismatch == Some(true) {
             " ⚠ HASH MISMATCH".red().bold().to_string()
@@ -206,8 +220,8 @@ pub fn print_summary(results: &[CheckResult], lang: Lang) {
         };
 
         println!(
-            "  {} {} → {}{}{}{}",
-            format!("{:<40}", info.pkg_name).yellow().bold(),
+            "  {:<32}  {:>12} → {:<16}{}{}{}",
+            r.parsed.folder_name.yellow().bold(),
             current.red(),
             latest.green().bold(),
             tag.dimmed(),
@@ -280,7 +294,7 @@ fn row_data(r: &CheckResult, lang: Lang) -> Vec<String> {
     };
 
     vec![
-        info.pkg_name.clone(),
+        r.parsed.folder_name.clone(),
         r.parsed
             .path
             .parent()

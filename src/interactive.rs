@@ -7,11 +7,37 @@ use std::sync::Arc;
 
 use crate::config::{Config, OutputFormat, PkgRule};
 use crate::i18n::{Lang, *};
-use crate::makefile_parser::{find_makefiles, parse_makefile};
+use crate::makefile_parser::{find_makefiles, parse_makefile, SourceType, TagTemplate};
 use crate::makefile_updater::{update_makefile, MakefileUpdate};
 use crate::reporter::{print_results_table, print_summary, save_report, CheckResult};
 use crate::snapshot::Snapshot;
 use crate::upstream::UpstreamChecker;
+
+/// Convert GitHub archive URL (returns 302 redirect) to codeload URL (direct download).
+/// Example:
+///   Input:  https://github.com/zwave-js/zwave-js-ui/archive/refs/tags/v11.19.1.tar.gz
+///   Output: https://codeload.github.com/zwave-js/zwave-js-ui/tar.gz/v11.19.1?
+fn convert_github_archive_to_codeload(url: &str) -> String {
+    // Pattern: github.com/<owner>/<repo>/archive/<path>/<ref>.tar.gz
+    if let Some(caps) = regex::Regex::new(r"https://github\.com/([^/]+)/([^/]+)/archive/(.+)\.tar\.gz$")
+        .unwrap()
+        .captures(url)
+    {
+        let owner = &caps[1];
+        let repo = &caps[2];
+        let path_and_ref = &caps[3];  // e.g., "refs/tags/v11.19.1" or "v1.0.0"
+
+        // Extract the actual ref from the path (remove refs/tags/ prefix if present)
+        let ref_part = path_and_ref.trim_start_matches("refs/tags/");
+
+        // Add ? suffix to match OpenWrt's typical codeload URL format
+        return format!(
+            "https://codeload.github.com/{}/{}/tar.gz/{}?",
+            owner, repo, ref_part
+        );
+    }
+    url.to_string()
+}
 
 pub async fn run() -> Result<()> {
     let mut config = Config::load();
@@ -548,11 +574,12 @@ async fn run_check(config: &Config, lang: Lang) -> Result<()> {
         println!("\n  {}\n", FORMAT_MISMATCH_HEADER.get(lang).magenta().bold());
         for r in &fmt_mismatch {
             let info = &r.upstream;
+            let latest = info.latest_version.as_deref().unwrap_or("?");
             println!(
-                "  {}  {}  →  {}  ({})",
-                format!("{:<35}", info.pkg_name).yellow(),
+                "  {:<32}  {:>12} → {:<20} ({})",
+                r.parsed.folder_name.yellow(),
                 info.current_version.dimmed(),
-                info.latest_version.as_deref().unwrap_or("?").magenta(),
+                latest.magenta(),
                 FORMAT_MISMATCH_NOTE.get(lang).dimmed(),
             );
         }
@@ -574,9 +601,9 @@ async fn run_check(config: &Config, lang: Lang) -> Result<()> {
             let info = &r.upstream;
             let v = info.latest_version.as_deref().unwrap_or("?");
             println!(
-                "  {:>3}.  {}  {}  →  {}",
+                "  {:>3}.  {:<30}  {:>12} → {}",
                 i + 1,
-                format!("{:<35}", info.pkg_name).yellow().bold(),
+                r.parsed.folder_name.yellow().bold(),
                 info.current_version.red(),
                 v.green().bold(),
             );
@@ -595,7 +622,7 @@ async fn run_check(config: &Config, lang: Lang) -> Result<()> {
             let names: Vec<String> = outdated.iter().map(|r| {
                 let v = r.upstream.latest_version.as_deref().unwrap_or("?");
                 format!(
-                    "{:<35}  {} → {}",
+                    "{:<32}  {:>12} → {}",
                     r.upstream.pkg_name, r.upstream.current_version, v
                 )
             }).collect();
@@ -653,11 +680,19 @@ async fn run_check(config: &Config, lang: Lang) -> Result<()> {
                         HASH_FETCH_TITLE_ONLY.get(lang)
                     };
                     println!("\n  {}\n", title.cyan().bold());
+                    // Print header
+                    println!(
+                        "  {:<32}  {:<14} {:<16} {}",
+                        "Package".dimmed(),
+                        "Version".dimmed(),
+                        "Status".dimmed(),
+                        "Commit/Hash".dimmed()
+                    );
                     let dl_path = config.dl_path.as_deref();
 
                     for r in &chosen {
                         let info   = &r.upstream;
-                        let pkg    = &info.pkg_name;
+                        let pkg    = &r.parsed.folder_name;
                         let parsed = &r.parsed;
 
                         // Fetch latest commit for commit-tracked packages
@@ -688,18 +723,22 @@ async fn run_check(config: &Config, lang: Lang) -> Result<()> {
                                 match &commit_result {
                                     Ok(c) => {
                                         commit_map.insert(pkg.clone(), c.clone());
+                                        let ver_str = info.latest_version.as_deref().unwrap_or("-");
                                         println!(
-                                            "  {}  {} {}",
-                                            format!("{:<35}", pkg).yellow().bold(),
+                                            "  {:<32}  {:<14} {:<16} {}",
+                                            pkg.yellow().bold(),
+                                            ver_str.green().bold(),
                                             COMMIT_FETCH_OK.get(lang),
                                             c[..c.len().min(12)].cyan(),
                                         );
                                     }
                                     Err(e) => {
                                         fetch_error_map.insert(pkg.clone(), format!("commit: {}", e));
+                                        let ver_str = info.latest_version.as_deref().unwrap_or("-");
                                         println!(
-                                            "  {}  {} {}",
-                                            format!("{:<35}", pkg).yellow(),
+                                            "  {:<32}  {:<14} {:<16} {}",
+                                            pkg.yellow(),
+                                            ver_str.green(),
                                             COMMIT_FETCH_ERR.get(lang).red(),
                                             e.to_string().dimmed(),
                                         );
@@ -710,61 +749,114 @@ async fn run_check(config: &Config, lang: Lang) -> Result<()> {
 
                         // For hash fetch we need a plain version to substitute into
                         // the URL/filename.  Use write_pkg_version (the safe Makefile
-                        // value) — commit-tracked packages have no tarball URL to fetch.
+                        // value) — commit-tracked packages may have upstream_tarball_url to fetch.
                         let new_version = match &info.write_pkg_version {
                             Some(v) => v,
                             None => {
-                                // Commit-tracked: no tarball to hash
-                                continue;
+                                // Commit-tracked: check if upstream_tarball_url is available
+                                if info.upstream_tarball_url.is_none() {
+                                    // No tarball URL available, skip hash fetch
+                                    continue;
+                                }
+                                // Use empty string as placeholder when version is not available
+                                // (upstream_tarball_url will be used directly)
+                                ""
                             }
                         };
 
                         // Download tarball + compute SHA-256
                         //
-                        // source_url / source_file may be None when the URL is defined
-                        // in an included .mk file (e.g. include/u-boot.mk) that the
-                        // parser cannot expand.  Fall back to upstream_url as the
-                        // download directory, and infer the filename from PKG_NAME +
-                        // PKG_VERSION (the standard OpenWrt convention).
-                        let url: &str = match parsed.source_url.as_deref() {
-                            Some(u) => u,
-                            None => match info.upstream_url.as_deref() {
-                                Some(u) => u,
-                                None => {
-                                    println!(
-                                        "  {}  {}",
-                                        format!("{:<35}", pkg).yellow(),
-                                        HASH_FETCH_NO_URL.get(lang).dimmed()
-                                    );
-                                    continue;
-                                }
-                            },
-                        };
-
-                        // Infer filename when PKG_SOURCE is not set in the Makefile.
-                        // Try common extensions in the order u-boot.mk uses them.
-                        let inferred_fname: String;
-                        let fname: &str = match parsed.source_file.as_deref() {
-                            Some(f) => f,
-                            None => {
-                                // Standard pattern: <PKG_NAME>-<PKG_VERSION>.<ext>
-                                // Try .tar.bz2, .tar.xz, .tar.gz in order
-                                inferred_fname = format!(
-                                    "{}-{}.tar.bz2",
-                                    parsed.pkg_name, parsed.pkg_version
+                        // Construct download URL and filename:
+                        // 1. Use upstream_tarball_url if available (e.g., CPAN, GitHub commit+tags)
+                        // 2. For GitHub Release packages without source_file: construct tarball URL
+                        // 3. For packages with source_url_file: append to source_url
+                        // 4. Otherwise: use source_url + source_file
+                        let (new_url, new_fname) = if let Some(ref tarball_url) = info.upstream_tarball_url {
+                            // Use pre-computed tarball URL from upstream check (CPAN, GitHub commit+tags)
+                            let fname = tarball_url
+                                .split('/')
+                                .last()
+                                .and_then(|s| s.split('?').next())  // Remove query string
+                                .map(|s| s.to_string())
+                                .unwrap_or_else(|| format!("{}-{}.tar.gz", parsed.pkg_name, new_version));
+                            (tarball_url.clone(), fname)
+                        } else if parsed.source_file.is_none()
+                            && matches!(&parsed.source_type, SourceType::GitHubRelease { .. })
+                        {
+                            // GitHub Release: construct tarball URL from owner/repo in source_type
+                            if let SourceType::GitHubRelease { owner, repo, tag_template } = &parsed.source_type {
+                                let tag = match tag_template {
+                                    TagTemplate::Plain => new_version.to_string(),
+                                    TagTemplate::WithV => format!("v{}", new_version),
+                                    TagTemplate::Custom(prefix) => prefix.replace("${VERSION}", new_version),
+                                };
+                                let tarball_url = format!(
+                                    "https://codeload.github.com/{}/{}/tar.gz/{}",
+                                    owner, repo, tag
                                 );
-                                &inferred_fname
+                                let tarball_fname = format!("{}-{}.tar.gz", repo, tag);
+                                (tarball_url, tarball_fname)
+                            } else {
+                                unreachable!()
                             }
-                        };
+                        } else {
+                            // Standard URL construction
+                            let base_url = match parsed.source_url.as_deref() {
+                                Some(u) => u,
+                                None => match info.upstream_url.as_deref() {
+                                    Some(u) => u,
+                                    None => {
+                                        println!(
+                                            "  {:<32}  {}",
+                                            pkg.yellow(),
+                                            HASH_FETCH_NO_URL.get(lang).dimmed()
+                                        );
+                                        continue;
+                                    }
+                                }
+                            };
 
-                        let new_fname = fname.replace(&parsed.pkg_version, new_version.as_str());
-                        let new_url   = url.replace(&parsed.pkg_version, new_version.as_str());
+                            // Handle PKG_SOURCE_URL_FILE (append to URL)
+                            // url_file may contain version (e.g., "v11.18.0.tar.gz")
+                            let url = if let Some(ref url_file) = parsed.source_url_file {
+                                let new_url_file = url_file.replace(&parsed.pkg_version, new_version);
+                                if base_url.ends_with('/') {
+                                    format!("{}{}", base_url, new_url_file)
+                                } else {
+                                    format!("{}/{}", base_url, new_url_file)
+                                }
+                            } else {
+                                base_url.to_string()
+                            };
+
+                            // Infer filename when PKG_SOURCE is not set
+                            let inferred_fname: String;
+                            let fname = match parsed.source_file.as_deref() {
+                                Some(f) => f,
+                                None => {
+                                    inferred_fname = format!(
+                                        "{}-{}.tar.bz2",
+                                        parsed.pkg_name, parsed.pkg_version
+                                    );
+                                    &inferred_fname
+                                }
+                            };
+
+                            let new_fname = fname.replace(&parsed.pkg_version, new_version);
+                            let new_url = url.replace(&parsed.pkg_version, new_version);
+
+                            // Convert GitHub archive URL to codeload for better reliability
+                            let new_url = convert_github_archive_to_codeload(&new_url);
+                            (new_url, new_fname)
+                        };
 
                         match checker.download_and_hash(&new_url, &new_fname, dl_path).await {
                             Ok(hash) => {
+                                let ver_str = info.latest_version.as_deref().unwrap_or("-");
                                 println!(
-                                    "  {}  {} {}",
-                                    format!("{:<35}", pkg).yellow().bold(),
+                                    "  {:<32}  {:<14} {:<16} {}",
+                                    pkg.yellow().bold(),
+                                    ver_str.green().bold(),
                                     HASH_FETCH_OK.get(lang),
                                     hash.cyan(),
                                 );
@@ -772,9 +864,11 @@ async fn run_check(config: &Config, lang: Lang) -> Result<()> {
                             }
                             Err(e) => {
                                 fetch_error_map.insert(pkg.clone(), format!("hash: {}", e));
+                                let ver_str = info.latest_version.as_deref().unwrap_or("-");
                                 println!(
-                                    "  {}  {} {}",
-                                    format!("{:<35}", pkg).yellow(),
+                                    "  {:<32}  {:<14} {:<16} {}",
+                                    pkg.yellow(),
+                                    ver_str.green(),
                                     HASH_FETCH_ERR.get(lang).red(),
                                     e.to_string().dimmed(),
                                 );

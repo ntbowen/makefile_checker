@@ -23,6 +23,8 @@ pub struct UpstreamInfo {
     pub latest_hash_sha256: Option<String>,
     pub is_outdated: Option<bool>,
     pub upstream_url: Option<String>,
+    /// Direct tarball download URL for the latest version (for hash computation)
+    pub upstream_tarball_url: Option<String>,
     pub check_error: Option<String>,
     /// source backend used to find this result
     pub source_backend: String,
@@ -186,6 +188,7 @@ impl UpstreamChecker {
                 latest_hash_sha256: None,
                 is_outdated: None,
                 upstream_url: None,
+                upstream_tarball_url: None,
                 check_error: Some(e.to_string()),
                 source_backend: "error".to_string(),
                 hash_mismatch: None,
@@ -562,6 +565,17 @@ impl UpstreamChecker {
                 // Case B/C: PKG_VERSION is the primary field
                 (Some(write_ver.clone()), write_src_ver)
             };
+            // Construct tarball URL for hash fetching
+            let tarball_tag = match tag_template {
+                TagTemplate::Plain => write_ver.clone(),
+                TagTemplate::WithV => format!("v{}", write_ver),
+                TagTemplate::Custom(prefix) => prefix.replace("${VERSION}", &write_ver),
+            };
+            let upstream_tarball_url = Some(format!(
+                "https://codeload.github.com/{}/{}/tar.gz/{}?",
+                owner, repo, tarball_tag
+            ));
+
             return Ok(UpstreamInfo {
                 pkg_name: parsed.pkg_name.clone(),
                 current_version: parsed.effective_version().to_string(),
@@ -572,6 +586,7 @@ impl UpstreamChecker {
                 latest_hash_sha256: None,
                 is_outdated: Some(is_outdated),
                 upstream_url: Some(upstream_url),
+                upstream_tarball_url,
                 check_error: None,
                 source_backend: "github-release".to_string(),
                 hash_mismatch: None,
@@ -680,6 +695,13 @@ impl UpstreamChecker {
                 // Case B/C: PKG_VERSION is primary
                 (Some(write_ver.clone()), write_src_ver)
             };
+
+            // Construct tarball URL for this tag (codeload format)
+            let tarball_url = format!(
+                "https://codeload.github.com/{}/{}/tar.gz/{}?",
+                owner, repo, tag.name
+            );
+
             return Ok(UpstreamInfo {
                 pkg_name: parsed.pkg_name.clone(),
                 current_version: parsed.effective_version().to_string(),
@@ -690,8 +712,9 @@ impl UpstreamChecker {
                 latest_hash_sha256: None,
                 is_outdated: Some(is_outdated),
                 upstream_url: Some(upstream_url.to_string()),
+                upstream_tarball_url: Some(tarball_url),
                 check_error: None,
-                source_backend: "github-tags".to_string(),
+                source_backend: "github-release".to_string(),
                 hash_mismatch: None,
                 write_pkg_version: effective_pkg_ver,
                 write_pkg_source_version: effective_src_ver,
@@ -779,6 +802,12 @@ impl UpstreamChecker {
                         bare_version.clone()
                     };
 
+                    // Construct tarball URL for this tag (codeload format)
+                    let tarball_url = format!(
+                        "https://codeload.github.com/{}/{}/tar.gz/{}?",
+                        owner, repo, tag_name
+                    );
+
                     return Ok(UpstreamInfo {
                         pkg_name: parsed.pkg_name.clone(),
                         current_version: parsed.pkg_version.clone(),
@@ -789,6 +818,7 @@ impl UpstreamChecker {
                         latest_hash_sha256: None,
                         is_outdated: Some(is_outdated),
                         upstream_url: Some(upstream_releases_url),
+                        upstream_tarball_url: Some(tarball_url),
                         check_error: None,
                         source_backend: "github-commit+tags".to_string(),
                         hash_mismatch: None,
@@ -857,6 +887,7 @@ impl UpstreamChecker {
                 latest_hash_sha256: None,
                 is_outdated: Some(is_outdated),
                 upstream_url: Some(upstream_url),
+                upstream_tarball_url: None,
                 check_error: None,
                 source_backend: "github-commit".to_string(),
                 hash_mismatch: None,
@@ -913,6 +944,7 @@ impl UpstreamChecker {
                 latest_hash_sha256: None,
                 is_outdated: Some(is_outdated),
                 upstream_url: Some(upstream_url),
+                upstream_tarball_url: None,
                 check_error: None,
                 source_backend: "github-tag-path".to_string(),
                 hash_mismatch: None,
@@ -993,6 +1025,7 @@ impl UpstreamChecker {
                 latest_hash_sha256: None,
                 is_outdated: Some(is_outdated),
                 upstream_url: Some(upstream_url),
+                upstream_tarball_url: None,
                 check_error: None,
                 source_backend: format!("gitlab({})", host),
                 hash_mismatch: None,
@@ -1041,6 +1074,7 @@ impl UpstreamChecker {
                 latest_hash_sha256: None,
                 is_outdated: Some(is_outdated),
                 upstream_url: Some(upstream_url),
+                upstream_tarball_url: None,
                 check_error: None,
                 source_backend: "sourceforge".to_string(),
                 hash_mismatch: None,
@@ -1086,6 +1120,7 @@ impl UpstreamChecker {
             latest_hash_sha256: None,
             is_outdated: Some(is_outdated),
             upstream_url: Some(upstream_url),
+            upstream_tarball_url: None,
             check_error: None,
             source_backend: "pypi".to_string(),
                 hash_mismatch: None,
@@ -1174,6 +1209,7 @@ impl UpstreamChecker {
                 latest_hash_sha256: None,
                 is_outdated: Some(is_outdated),
                 upstream_url: Some(upstream_url),
+                upstream_tarball_url: None,
                 check_error: None,
                 source_backend: "repology".to_string(),
                 hash_mismatch: None,
@@ -1233,6 +1269,7 @@ impl UpstreamChecker {
                 latest_hash_sha256: None,
                 is_outdated: Some(is_outdated),
                 upstream_url: Some(upstream_url),
+                upstream_tarball_url: None,
                 check_error: None,
                 source_backend: "bitbucket".to_string(),
                 hash_mismatch: None,
@@ -1288,6 +1325,7 @@ impl UpstreamChecker {
                 latest_hash_sha256: None,
                 is_outdated: Some(is_outdated),
                 upstream_url: Some(upstream_url),
+                upstream_tarball_url: None,
                 check_error: None,
                 source_backend: format!("gitea({})", host),
                 hash_mismatch: None,
@@ -1338,6 +1376,7 @@ impl UpstreamChecker {
             latest_hash_sha256: None,
             is_outdated: Some(is_outdated),
             upstream_url: Some(upstream_url),
+            upstream_tarball_url: None,
             check_error: None,
             source_backend: "crates.io".to_string(),
                 hash_mismatch: None,
@@ -1405,6 +1444,7 @@ impl UpstreamChecker {
             latest_hash_sha256: None,
             is_outdated: Some(is_outdated),
             upstream_url: Some(upstream_url),
+            upstream_tarball_url: None,
             check_error: None,
             source_backend: "npm".to_string(),
                 hash_mismatch: None,
@@ -1450,6 +1490,7 @@ impl UpstreamChecker {
             latest_hash_sha256: None,
             is_outdated: Some(is_outdated),
             upstream_url: Some(upstream_url),
+            upstream_tarball_url: None,
             check_error: None,
             source_backend: "rubygems".to_string(),
                 hash_mismatch: None,
@@ -1499,6 +1540,7 @@ impl UpstreamChecker {
                 latest_hash_sha256: None,
                 is_outdated: Some(is_outdated),
                 upstream_url: Some(upstream_url),
+                upstream_tarball_url: None,
                 check_error: None,
                 source_backend: "hackage".to_string(),
                 hash_mismatch: None,
@@ -1526,7 +1568,11 @@ impl UpstreamChecker {
         let upstream_url = format!("https://metacpan.org/dist/{}", name);
 
         #[derive(Deserialize)]
-        struct CpanResp { version: serde_json::Value }
+        struct CpanResp {
+            version: serde_json::Value,
+            author: Option<String>,
+            download_url: Option<String>,
+        }
 
         let resp: CpanResp = self
             .plain_client
@@ -1543,6 +1589,28 @@ impl UpstreamChecker {
         let version = raw.trim_start_matches('v').to_string();
         let is_outdated = compare_versions(parsed.effective_version(), &version);
 
+        // Use MetaCPAN's download_url if available, otherwise construct from author
+        let tarball_url = if let Some(url) = resp.download_url {
+            url
+        } else if let Some(author) = resp.author {
+            // Get filename from PKG_SOURCE (e.g., "DBI-1.647.tar.gz" -> "DBI")
+            let filename = parsed.source_file.as_ref()
+                .and_then(|s| s.split('-').next())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| name.to_string());
+            format!(
+                "https://cpan.metacpan.org/authors/id/{}/{}/{}/{}-{}.tar.gz",
+                &author[..1].to_uppercase(),
+                &author[..2].to_uppercase(),
+                author,
+                filename,
+                version
+            )
+        } else {
+            // Fallback: use the original source URL pattern
+            String::new()
+        };
+
         Ok(UpstreamInfo {
             pkg_name: parsed.pkg_name.clone(),
             current_version: parsed.effective_version().to_string(),
@@ -1553,6 +1621,7 @@ impl UpstreamChecker {
             latest_hash_sha256: None,
             is_outdated: Some(is_outdated),
             upstream_url: Some(upstream_url),
+            upstream_tarball_url: Some(tarball_url),
             check_error: None,
             source_backend: "cpan".to_string(),
                 hash_mismatch: None,
@@ -1601,6 +1670,7 @@ impl UpstreamChecker {
             latest_hash_sha256: None,
             is_outdated: Some(is_outdated),
             upstream_url: Some(upstream_url),
+            upstream_tarball_url: None,
             check_error: None,
             source_backend: "pecl".to_string(),
             hash_mismatch: None,
@@ -1682,6 +1752,7 @@ impl UpstreamChecker {
                 latest_hash_sha256: None,
                 is_outdated: Some(is_outdated),
                 upstream_url: Some(upstream_url),
+                upstream_tarball_url: None,
                 check_error: None,
                 source_backend: "anitya".to_string(),
                 hash_mismatch: None,
@@ -1709,6 +1780,7 @@ impl UpstreamChecker {
             latest_hash_sha256: None,
             is_outdated: None,
             upstream_url: None,
+            upstream_tarball_url: None,
             check_error: Some(reason.to_string()),
             source_backend: reason.to_string(),
             hash_mismatch: None,
@@ -1769,6 +1841,7 @@ impl UpstreamChecker {
                 latest_hash_sha256: None,
                 is_outdated: Some(is_outdated),
                 upstream_url: Some(upstream_url),
+                upstream_tarball_url: None,
                 check_error: None,
                 source_backend: "kernel.org".to_string(),
                 hash_mismatch: None,
@@ -1819,6 +1892,7 @@ impl UpstreamChecker {
                 latest_hash_sha256: None,
                 is_outdated: Some(is_outdated),
                 upstream_url: Some(upstream_url.to_string()),
+                upstream_tarball_url: None,
                 check_error: None,
                 source_backend: "kernel.org".to_string(),
                 hash_mismatch: None,
@@ -1881,6 +1955,7 @@ impl UpstreamChecker {
                 latest_hash_sha256: None,
                             is_outdated: Some(is_outdated),
                             upstream_url: Some(repo_url.to_string()),
+                            upstream_tarball_url: None,
                             check_error: None,
                             source_backend: "cgit".to_string(),
                 hash_mismatch: None,
@@ -1914,6 +1989,7 @@ impl UpstreamChecker {
                 latest_hash_sha256: None,
                 is_outdated: Some(is_outdated),
                 upstream_url: Some(repo_url.to_string()),
+                upstream_tarball_url: None,
                 check_error: None,
                 source_backend: "cgit".to_string(),
                 hash_mismatch: None,
@@ -1972,6 +2048,7 @@ impl UpstreamChecker {
                 latest_hash_sha256: None,
                 is_outdated: Some(is_outdated),
                 upstream_url: Some(upstream_url),
+                upstream_tarball_url: None,
                 check_error: None,
                 source_backend: "maven-central".to_string(),
                 hash_mismatch: None,
@@ -2018,6 +2095,7 @@ impl UpstreamChecker {
             latest_hash_sha256: None,
             is_outdated: Some(is_outdated),
             upstream_url: Some(upstream_url),
+            upstream_tarball_url: None,
             check_error: None,
             source_backend: "go-module".to_string(),
                 hash_mismatch: None,
@@ -2068,6 +2146,7 @@ impl UpstreamChecker {
                 latest_hash_sha256: None,
                 is_outdated: Some(is_outdated),
                 upstream_url: Some(url.to_string()),
+                upstream_tarball_url: None,
                 check_error: None,
                 source_backend: "url-regex".to_string(),
                 hash_mismatch: None,
@@ -2120,7 +2199,18 @@ impl UpstreamChecker {
     ) -> Result<String> {
         use sha2::{Digest, Sha256};
 
-        let full_url = if url.ends_with('/') {
+        // Check if URL is already a full file URL (ends with archive extension, optionally with ?)
+        let url_without_query = url.split('?').next().unwrap_or(url);
+        let is_full_file_url = url_without_query.ends_with(".tar.gz")
+            || url_without_query.ends_with(".tar.bz2")
+            || url_without_query.ends_with(".tar.xz")
+            || url_without_query.ends_with(".tgz")
+            || url_without_query.ends_with(".zip");
+
+        let full_url = if is_full_file_url {
+            // URL is already a complete download link (e.g., codeload or CPAN download_url)
+            url.to_string()
+        } else if url.ends_with('/') {
             format!("{}{}", url, fname)
         } else {
             format!("{}/{}", url, fname)
@@ -2836,12 +2926,14 @@ mod tests {
     fn make_parsed(current: &str) -> ParsedMakefile {
         ParsedMakefile {
             path: PathBuf::from("/tmp/Makefile"),
+            folder_name: "testpkg".to_string(),
             pkg_name: "testpkg".to_string(),
             pkg_version: current.to_string(),
             pkg_release: None,
             source_url: None,
             source_urls: vec![],
             source_file: None,
+            source_url_file: None,
             pkg_hash: None,
             pkg_source_date: None,
             pkg_source_version: None,
@@ -2862,6 +2954,7 @@ mod tests {
             latest_hash_sha256: None,
             is_outdated: Some(compare_versions(current, latest)),
             upstream_url: None,
+            upstream_tarball_url: None,
             check_error: None,
             source_backend: "test".to_string(),
             hash_mismatch: None,

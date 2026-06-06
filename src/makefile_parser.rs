@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 #[allow(dead_code)]
 pub struct ParsedMakefile {
     pub path: PathBuf,
+    /// The folder name containing the Makefile (e.g., "test_folder" for test_folder/Makefile)
+    pub folder_name: String,
     pub pkg_name: String,
     pub pkg_version: String,
     pub pkg_release: Option<String>,
@@ -15,6 +17,8 @@ pub struct ParsedMakefile {
     /// All mirror URLs from PKG_SOURCE_URL (space/newline separated)
     pub source_urls: Vec<String>,
     pub source_file: Option<String>,
+    /// PKG_SOURCE_URL_FILE - extra filename appended to PKG_SOURCE_URL
+    pub source_url_file: Option<String>,
     pub pkg_hash: Option<String>,
     pub pkg_source_date: Option<String>,
     pub pkg_source_version: Option<String>,
@@ -316,6 +320,14 @@ pub fn parse_makefile(path: &Path) -> Result<Option<ParsedMakefile>> {
         Some(expand_vars(&raw_source, &vars))
     };
 
+    // PKG_SOURCE_URL_FILE - filename appended to PKG_SOURCE_URL to form full download URL
+    let raw_source_url_file = vars.get("PKG_SOURCE_URL_FILE").cloned().unwrap_or_default();
+    let source_url_file = if raw_source_url_file.is_empty() {
+        None
+    } else {
+        Some(expand_vars(&raw_source_url_file, &vars))
+    };
+
     // Try each URL until we get a recognised source type
     let source_type_from_url = source_urls
         .iter()
@@ -509,14 +521,23 @@ pub fn parse_makefile(path: &Path) -> Result<Option<ParsedMakefile>> {
         SourceType::Unknown
     });
 
+    // Get folder name from path (parent directory name)
+    let folder_name = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| pkg_name.clone());
+
     Ok(Some(ParsedMakefile {
         path: path.to_path_buf(),
+        folder_name,
         pkg_name,
         pkg_version,
         pkg_release,
         source_url,
         source_urls,
         source_file,
+        source_url_file,
         pkg_hash,
         pkg_source_date,
         pkg_source_version,
@@ -1437,9 +1458,9 @@ static RE_CPAN_DIR: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"https?://(?:www\.cpan\.org|cpan\.metacpan\.org|search\.cpan\.org)/(?:CPAN/)?authors/").unwrap()
 });
 
-// github.com/<owner>/<repo>  — bare repo URL without .git suffix or any sub-path
+// github.com/<owner>/<repo>  — bare repo URL without or with .git suffix
 static RE_GITHUB_BARE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^https://github\.com/([^/]+)/([^/]+)$").unwrap()
+    Regex::new(r"^https://github\.com/([^/]+)/([^/]+?)(?:\.git)?$").unwrap()
 });
 
 static RE_KERNELORG: LazyLock<Regex> = LazyLock::new(|| {

@@ -298,8 +298,9 @@ pub const HASH_FETCH_NO_FILE: T = T(
 );
 pub const HASH_FETCH_OK: T = T("hash fetched:", "哈希获取成功:");
 pub const HASH_FETCH_ERR: T = T("hash error:", "哈希获取失败:");
-pub const COMMIT_FETCH_OK: T = T("latest commit:", "最新 commit:");
-pub const COMMIT_FETCH_ERR: T = T("commit error:", "commit 获取失败:");
+pub const COMMIT_FETCH_OK: T = T("latest commit:", "最新版本提交:");
+pub const COMMIT_FETCH_ERR: T = T("commit error:", "版本提交失败:");
+pub const LATEST_VERSION: T = T("latest version:", "最新版本:");
 
 // Makefile update
 pub const UPDATE_TITLE: T = T(
