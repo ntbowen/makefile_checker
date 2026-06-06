@@ -1059,8 +1059,8 @@ impl UpstreamChecker {
             .error_for_status().context("sf rss HTTP error")?
             .text().await.context("read sf rss body")?;
 
-        // Very simple extraction: look for version-like strings in <title> tags
-        let version = extract_version_from_sf_rss(&body, &parsed.pkg_version);
+        // Extract version from project-specific paths only (avoid matching sub-projects)
+        let version = extract_version_from_sf_rss(&body, project, &parsed.pkg_version);
 
         if let Some(v) = version {
             let is_outdated = compare_versions(parsed.effective_version(), &v);
@@ -2611,18 +2611,54 @@ fn find_best_tag<'a>(
     candidates.into_iter().next()
 }
 
-/// Extract version from SourceForge RSS feed body
-fn extract_version_from_sf_rss(body: &str, current: &str) -> Option<String> {
+/// Extract version from SourceForge RSS feed body.
+/// Matches paths that start with the project name, but excludes known sub-projects
+/// (e.g., libdbi-drivers/1.0 should NOT match when checking libdbi/0.9.0).
+/// Allows project name extensions (e.g., dejavu-fonts-ttf for project dejavu).
+///
+/// Supports two SourceForge path formats:
+/// - /{project}/{version}/              (e.g., /libdbi/0.9.0/)
+/// - /{project}/{project}-{version}/    (e.g., /libdbi/libdbi-0.9.0/)
+fn extract_version_from_sf_rss(body: &str, project: &str, current: &str) -> Option<String> {
     use std::sync::LazyLock;
     use regex::Regex;
-    static RE_SF_TITLE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"/([0-9]+\.[0-9]+(?:\.[0-9]+)*)/").unwrap()
-    });
 
-    // Collect all version candidates from RSS <title> lines
-    let mut versions: Vec<String> = RE_SF_TITLE
+    // Match two SourceForge path formats:
+    // 1. /{project}/{version}/           -> group 1 = project, group 2 = version
+    // 2. /{project}/{project}-{version}/ -> group 1 = project, group 3 = version
+    let pattern = format!(
+        r"/{}/(?:({})?-?([0-9]+\.[0-9]+(?:\.[0-9]+)*))",
+        regex::escape(project),
+        regex::escape(project)
+    );
+    static RE_CACHE: LazyLock<std::sync::Mutex<std::collections::HashMap<String, Regex>>> =
+        LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+    let re = {
+        let mut cache = RE_CACHE.lock().unwrap();
+        cache.entry(pattern.clone()).or_insert_with(|| {
+            Regex::new(&pattern).unwrap()
+        }).clone()
+    };
+
+    // Known sub-project suffixes to exclude
+    const SUBPROJECT_SUFFIXES: &[&str] = &[
+        "-drivers", "-docs", "-utils", "-tools",
+        "-server", "-client", "-core", "-extra", "-plugin"
+    ];
+
+    // Collect all version candidates from RSS paths, filtering out sub-projects
+    let mut versions: Vec<String> = re
         .captures_iter(body)
-        .map(|c| c[1].to_string())
+        .filter(|c| {
+            // Check the path part after project name for sub-project suffixes
+            let path_part = c.get(1).map(|m| m.as_str()).unwrap_or("");
+            !SUBPROJECT_SUFFIXES.iter().any(|suffix| path_part.contains(suffix))
+        })
+        .filter_map(|c| {
+            // Version is in group 2 or 3 depending on format
+            c.get(2).or_else(|| c.get(3)).map(|m| m.as_str().to_string())
+        })
         .filter(|v| !is_prerelease_tag(v))
         .collect();
 

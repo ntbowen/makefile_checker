@@ -31,9 +31,9 @@ async fn main() -> Result<()> {
     println!(
         "  {}  {}\n  {}  {}\n",
         BANNER_SUBTITLE.get(Lang::En).white(),
-        "v0.1.0".dimmed(),
+        format!("v{}", env!("CARGO_PKG_VERSION")).dimmed(),
         BANNER_SUBTITLE.get(Lang::Zh).white(),
-        "v0.1.0".dimmed(),
+        format!("v{}", env!("CARGO_PKG_VERSION")).dimmed(),
     );
 
     interactive::run().await
