@@ -1070,7 +1070,14 @@ impl UpstreamChecker {
 
         // Extract version from project-specific paths only (avoid matching sub-projects)
         // For gensio (in ser2net project), filter paths to only match those containing "gensio"
-        let path_filter = if parsed.pkg_name == "gensio" { Some("gensio") } else { None };
+        // For net-snmp, filter paths to only match the main net-snmp directory
+        let path_filter = if parsed.pkg_name == "gensio" {
+            Some("gensio")
+        } else if parsed.pkg_name == "net-snmp" {
+            Some("net-snmp")
+        } else {
+            None
+        };
         let version = extract_version_from_sf_rss(&body, project, &parsed.pkg_version, path_filter);
 
         if let Some(v) = version {
@@ -1080,6 +1087,11 @@ impl UpstreamChecker {
             let upstream_tarball_url = if parsed.pkg_name == "gensio" {
                 Some(format!(
                     "https://downloads.sourceforge.net/project/ser2net/gensio/gensio-{}/gensio-{}.tar.gz",
+                    v, v
+                ))
+            } else if parsed.pkg_name == "net-snmp" {
+                Some(format!(
+                    "https://downloads.sourceforge.net/project/net-snmp/net-snmp/{}/net-snmp-{}.tar.gz",
                     v, v
                 ))
             } else {
