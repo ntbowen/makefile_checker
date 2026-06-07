@@ -573,10 +573,12 @@ impl UpstreamChecker {
                 (Some(write_ver.clone()), write_src_ver)
             };
             // Construct tarball URL for hash fetching
+            // For Custom templates, use the original tag name to preserve
+            // the exact separator format (e.g., release_3_2_10 for FreeRADIUS)
             let tarball_tag = match tag_template {
                 TagTemplate::Plain => write_ver.clone(),
                 TagTemplate::WithV => format!("v{}", write_ver),
-                TagTemplate::Custom(prefix) => prefix.replace("${VERSION}", &write_ver),
+                TagTemplate::Custom(_) => tag.clone(),
             };
             let upstream_tarball_url = Some(format!(
                 "https://codeload.github.com/{}/{}/tar.gz/{}?",

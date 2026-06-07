@@ -814,10 +814,15 @@ async fn run_check(config: &Config, lang: Lang) -> Result<()> {
                         {
                             // GitHub Release: construct tarball URL from owner/repo in source_type
                             if let SourceType::GitHubRelease { owner, repo, tag_template } = &parsed.source_type {
+                                // For Custom templates, use the original tag name from upstream check
+                                // to preserve the exact separator format (e.g., release_3_2_10)
                                 let tag = match tag_template {
                                     TagTemplate::Plain => new_version.to_string(),
                                     TagTemplate::WithV => format!("v{}", new_version),
-                                    TagTemplate::Custom(prefix) => prefix.replace("${VERSION}", new_version),
+                                    TagTemplate::Custom(_) => info.latest_tag.clone().unwrap_or_else(|| {
+                                        // Fallback: construct from template (may not preserve separators)
+                                        new_version.to_string()
+                                    }),
                                 };
                                 let tarball_url = format!(
                                     "https://codeload.github.com/{}/{}/tar.gz/{}",
