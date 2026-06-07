@@ -1,6 +1,6 @@
 [package]
 name = "makefile_checker"
-version = "0.1.18"
+version = "0.1.24"
 edition = "2021"
 description = "OpenWrt Makefile upstream version checker"
 authors = ["zagwrt"]

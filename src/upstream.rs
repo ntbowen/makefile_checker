@@ -1800,7 +1800,16 @@ impl UpstreamChecker {
             .and_then(|u| url::Url::parse(u).ok())
             .and_then(|u| u.host_str().map(|h| h.to_lowercase()));
 
-        let best = if let Some(ref host) = source_host {
+        // For net-snmp, select the official net-snmp.org project (not CPAN)
+        let best = if parsed.pkg_name == "net-snmp" {
+            resp.items.iter()
+                .find(|p| {
+                    p.homepage.as_deref()
+                        .map(|h| h.contains("net-snmp.org"))
+                        .unwrap_or(false)
+                })
+                .or_else(|| resp.items.first())
+        } else if let Some(ref host) = source_host {
             resp.items.iter()
                 .find(|p| {
                     p.homepage.as_deref()
@@ -1828,7 +1837,12 @@ impl UpstreamChecker {
                 latest_hash_sha256: None,
                 is_outdated: Some(is_outdated),
                 upstream_url: Some(upstream_url),
-                upstream_tarball_url: if parsed.pkg_name == "hwloc" {
+                upstream_tarball_url: if parsed.pkg_name == "net-snmp" {
+                    Some(format!(
+                        "https://downloads.sourceforge.net/project/net-snmp/net-snmp/{0}/net-snmp-{0}.tar.gz",
+                        v
+                    ))
+                } else if parsed.pkg_name == "hwloc" {
                     let major_minor = v.split('.').take(2).collect::<Vec<_>>().join(".");
                     Some(format!(
                         "https://download.open-mpi.org/release/hwloc/v{}/hwloc-{}.tar.bz2",
@@ -2765,6 +2779,10 @@ fn extract_version_from_sf_rss(body: &str, project: &str, current: &str, path_fi
             if SUBPROJECT_SUFFIXES.iter().any(|suffix| path_part.contains(suffix)) {
                 return false;
             }
+            // Filter out pre-release paths (e.g., 5.10-pre-releases)
+            if path_part.contains("pre") || path_part.contains("rc") || path_part.contains("beta") {
+                return false;
+            }
             // Apply optional path filter (e.g., for gensio in ser2net project)
             if let Some(filter) = path_filter {
                 let full_match = c.get(0).map(|m| m.as_str()).unwrap_or("");
@@ -2779,7 +2797,21 @@ fn extract_version_from_sf_rss(body: &str, project: &str, current: &str, path_fi
         .filter(|v| !is_prerelease_tag(v))
         .collect();
 
-    versions.sort_by(|a, b| version_cmp(b, a));
+    // For net-snmp, prefer versions with more segments (e.g., 5.9.5.2 over 5.10)
+    if project == "net-snmp" {
+        versions.sort_by(|a, b| {
+            let a_segments = a.split('.').count();
+            let b_segments = b.split('.').count();
+            if a_segments != b_segments {
+                // More segments = higher priority
+                b_segments.cmp(&a_segments)
+            } else {
+                version_cmp(b, a)
+            }
+        });
+    } else {
+        versions.sort_by(|a, b| version_cmp(b, a));
+    }
     versions.into_iter().next().filter(|v| v != current)
 }
 
