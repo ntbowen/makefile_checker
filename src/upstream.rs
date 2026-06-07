@@ -1067,10 +1067,23 @@ impl UpstreamChecker {
             .text().await.context("read sf rss body")?;
 
         // Extract version from project-specific paths only (avoid matching sub-projects)
-        let version = extract_version_from_sf_rss(&body, project, &parsed.pkg_version);
+        // For gensio (in ser2net project), filter paths to only match those containing "gensio"
+        let path_filter = if parsed.pkg_name == "gensio" { Some("gensio") } else { None };
+        let version = extract_version_from_sf_rss(&body, project, &parsed.pkg_version, path_filter);
 
         if let Some(v) = version {
             let is_outdated = compare_versions(parsed.effective_version(), &v);
+
+            // Construct upstream_tarball_url for SourceForge packages
+            let upstream_tarball_url = if parsed.pkg_name == "gensio" {
+                Some(format!(
+                    "https://downloads.sourceforge.net/project/ser2net/gensio/gensio-{}/gensio-{}.tar.gz",
+                    v, v
+                ))
+            } else {
+                None
+            };
+
             return Ok(UpstreamInfo {
                 pkg_name: parsed.pkg_name.clone(),
                 current_version: parsed.effective_version().to_string(),
@@ -1081,7 +1094,7 @@ impl UpstreamChecker {
                 latest_hash_sha256: None,
                 is_outdated: Some(is_outdated),
                 upstream_url: Some(upstream_url),
-                upstream_tarball_url: None,
+                upstream_tarball_url,
                 check_error: None,
                 source_backend: "sourceforge".to_string(),
                 hash_mismatch: None,
@@ -2685,7 +2698,10 @@ fn find_best_tag<'a>(
 /// Supports two SourceForge path formats:
 /// - /{project}/{version}/              (e.g., /libdbi/0.9.0/)
 /// - /{project}/{project}-{version}/    (e.g., /libdbi/libdbi-0.9.0/)
-fn extract_version_from_sf_rss(body: &str, project: &str, current: &str) -> Option<String> {
+///
+/// For packages sharing a SourceForge project (e.g., gensio in ser2net project),
+/// use path_filter to only match paths containing the package name.
+fn extract_version_from_sf_rss(body: &str, project: &str, current: &str, path_filter: Option<&str>) -> Option<String> {
     use std::sync::LazyLock;
     use regex::Regex;
 
@@ -2719,7 +2735,15 @@ fn extract_version_from_sf_rss(body: &str, project: &str, current: &str) -> Opti
         .filter(|c| {
             // Check the path part after project name for sub-project suffixes
             let path_part = c.get(1).map(|m| m.as_str()).unwrap_or("");
-            !SUBPROJECT_SUFFIXES.iter().any(|suffix| path_part.contains(suffix))
+            if SUBPROJECT_SUFFIXES.iter().any(|suffix| path_part.contains(suffix)) {
+                return false;
+            }
+            // Apply optional path filter (e.g., for gensio in ser2net project)
+            if let Some(filter) = path_filter {
+                let full_match = c.get(0).map(|m| m.as_str()).unwrap_or("");
+                return full_match.contains(filter);
+            }
+            true
         })
         .filter_map(|c| {
             // Version is in group 2 or 3 depending on format
