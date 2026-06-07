@@ -1252,6 +1252,13 @@ impl UpstreamChecker {
                     "https://download.gnome.org/sources/libsoup/{}/libsoup-{}.tar.xz",
                     major_minor, version
                 ))
+            } else if parsed.pkg_name == "haproxy" {
+                // haproxy: https://www.haproxy.org/download/{major_minor}/src/haproxy-{version}.tar.gz
+                let major_minor = version.split('.').take(2).collect::<Vec<_>>().join(".");
+                Some(format!(
+                    "https://www.haproxy.org/download/{}/src/haproxy-{}.tar.gz",
+                    major_minor, version
+                ))
             } else {
                 None
             };
@@ -1819,6 +1826,12 @@ impl UpstreamChecker {
                     let major_minor = v.split('.').take(2).collect::<Vec<_>>().join(".");
                     Some(format!(
                         "https://download.gnome.org/sources/libsoup/{}/libsoup-{}.tar.xz",
+                        major_minor, v
+                    ))
+                } else if parsed.pkg_name == "haproxy" {
+                    let major_minor = v.split('.').take(2).collect::<Vec<_>>().join(".");
+                    Some(format!(
+                        "https://www.haproxy.org/download/{}/src/haproxy-{}.tar.gz",
                         major_minor, v
                     ))
                 } else { None },

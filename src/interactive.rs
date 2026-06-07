@@ -67,6 +67,34 @@ fn update_openmpi_style_url(base_url: &str, old_version: &str, new_version: &str
     base_url.replace(&pattern, &replacement)
 }
 
+/// Update haproxy style URL where the path contains /download/{MAJOR}.{MINOR}/
+/// Example:
+///   base_url: https://www.haproxy.org/download/3.3/src
+///   old_version: 3.3.10
+///   new_version: 3.4.0
+///   Returns: https://www.haproxy.org/download/3.4/src
+fn update_haproxy_style_url(base_url: &str, old_version: &str, new_version: &str) -> String {
+    // Extract major.minor from version (e.g., "3.4.0" -> "3.4")
+    let extract_major_minor = |v: &str| -> String {
+        let segs: Vec<&str> = v.split('.').collect();
+        if segs.len() >= 2 {
+            format!("{}.{}", segs[0], segs[1])
+        } else {
+            v.to_string()
+        }
+    };
+
+    let old_major_minor = extract_major_minor(old_version);
+    let new_major_minor = extract_major_minor(new_version);
+
+    // Pattern: /download/{MAJOR}.{MINOR}/ in the URL path
+    // Replace /download/3.3/ with /download/3.4/
+    let pattern = format!("/download/{}/", regex::escape(&old_major_minor));
+    let replacement = format!("/download/{}/", new_major_minor);
+
+    base_url.replace(&pattern, &replacement)
+}
+
 pub async fn run() -> Result<()> {
     let mut config = Config::load();
 
@@ -864,6 +892,10 @@ async fn run_check(config: &Config, lang: Lang) -> Result<()> {
                                 // Pattern: https://download.open-mpi.org/release/hwloc/v2.13
                                 if base_url.contains("open-mpi.org") && regex::Regex::new(r"/v[0-9]+\.[0-9]+(/|$)").unwrap().is_match(base_url) {
                                     update_openmpi_style_url(base_url, &parsed.pkg_version, new_version)
+                                }
+                                // Check for haproxy style URL: https://www.haproxy.org/download/3.3/src
+                                else if base_url.contains("haproxy.org") && regex::Regex::new(r"/download/[0-9]+\.[0-9]+(/|$)").unwrap().is_match(base_url) {
+                                    update_haproxy_style_url(base_url, &parsed.pkg_version, new_version)
                                 } else {
                                     base_url.to_string()
                                 }
@@ -887,6 +919,14 @@ async fn run_check(config: &Config, lang: Lang) -> Result<()> {
                             // For Open MPI style URL, the path already has correct major.minor
                             // Just append the filename (which contains full version)
                             let new_url = if url.contains("open-mpi.org") {
+                                if url.ends_with('/') {
+                                    format!("{}{}", url, new_fname)
+                                } else {
+                                    format!("{}/{}", url, new_fname)
+                                }
+                            }
+                            // For haproxy style URL, path already updated by update_haproxy_style_url
+                            else if url.contains("haproxy.org") {
                                 if url.ends_with('/') {
                                     format!("{}{}", url, new_fname)
                                 } else {
