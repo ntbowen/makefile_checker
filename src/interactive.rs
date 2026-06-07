@@ -39,6 +39,34 @@ fn convert_github_archive_to_codeload(url: &str) -> String {
     url.to_string()
 }
 
+/// Update Open MPI style URL (e.g., hwloc) where the path contains v{MAJOR}.{MINOR}
+/// Example:
+///   base_url: https://download.open-mpi.org/release/hwloc/v2.13
+///   old_version: 2.13.0
+///   new_version: 2.14.0rc1
+///   Returns: https://download.open-mpi.org/release/hwloc/v2.14
+fn update_openmpi_style_url(base_url: &str, old_version: &str, new_version: &str) -> String {
+    // Extract major.minor from version (e.g., "2.14.0rc1" -> "2.14")
+    let extract_major_minor = |v: &str| -> String {
+        let segs: Vec<&str> = v.split('.').collect();
+        if segs.len() >= 2 {
+            format!("{}.{}", segs[0], segs[1])
+        } else {
+            v.to_string()
+        }
+    };
+
+    let old_major_minor = extract_major_minor(old_version);
+    let new_major_minor = extract_major_minor(new_version);
+
+    // Pattern: v{MAJOR}.{MINOR} in the URL path
+    // Replace v2.13 with v2.14
+    let pattern = format!("v{}", regex::escape(&old_major_minor));
+    let replacement = format!("v{}", new_major_minor);
+
+    base_url.replace(&pattern, &replacement)
+}
+
 pub async fn run() -> Result<()> {
     let mut config = Config::load();
 
@@ -771,6 +799,7 @@ async fn run_check(config: &Config, lang: Lang) -> Result<()> {
                         // 2. For GitHub Release packages without source_file: construct tarball URL
                         // 3. For packages with source_url_file: append to source_url
                         // 4. Otherwise: use source_url + source_file
+
                         let (new_url, new_fname) = if let Some(ref tarball_url) = info.upstream_tarball_url {
                             // Use pre-computed tarball URL from upstream check (CPAN, GitHub commit+tags)
                             let fname = tarball_url
@@ -826,7 +855,13 @@ async fn run_check(config: &Config, lang: Lang) -> Result<()> {
                                     format!("{}/{}", base_url, new_url_file)
                                 }
                             } else {
-                                base_url.to_string()
+                                // Check for Open MPI style URL (e.g., hwloc with v{MAJOR}.{MINOR} path)
+                                // Pattern: https://download.open-mpi.org/release/hwloc/v2.13
+                                if base_url.contains("open-mpi.org") && regex::Regex::new(r"/v[0-9]+\.[0-9]+(/|$)").unwrap().is_match(base_url) {
+                                    update_openmpi_style_url(base_url, &parsed.pkg_version, new_version)
+                                } else {
+                                    base_url.to_string()
+                                }
                             };
 
                             // Infer filename when PKG_SOURCE is not set
@@ -843,7 +878,18 @@ async fn run_check(config: &Config, lang: Lang) -> Result<()> {
                             };
 
                             let new_fname = fname.replace(&parsed.pkg_version, new_version);
-                            let new_url = url.replace(&parsed.pkg_version, new_version);
+
+                            // For Open MPI style URL, the path already has correct major.minor
+                            // Just append the filename (which contains full version)
+                            let new_url = if url.contains("open-mpi.org") {
+                                if url.ends_with('/') {
+                                    format!("{}{}", url, new_fname)
+                                } else {
+                                    format!("{}/{}", url, new_fname)
+                                }
+                            } else {
+                                url.replace(&parsed.pkg_version, new_version)
+                            };
 
                             // Convert GitHub archive URL to codeload for better reliability
                             let new_url = convert_github_archive_to_codeload(&new_url);
@@ -870,7 +916,7 @@ async fn run_check(config: &Config, lang: Lang) -> Result<()> {
                                     pkg.yellow(),
                                     ver_str.green(),
                                     HASH_FETCH_ERR.get(lang).red(),
-                                    e.to_string().dimmed(),
+                                    format!("{} (URL: {})", e.to_string().dimmed(), new_url.dimmed()),
                                 );
                             }
                         }

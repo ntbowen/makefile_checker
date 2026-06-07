@@ -292,20 +292,27 @@ impl UpstreamChecker {
         }
 
         let result = match &parsed.source_type {
-            SourceType::GitHubRelease { owner, repo, tag_template } =>
-                self.check_github_release(parsed, owner, repo, tag_template).await,
-            SourceType::GitHubCommit { owner, repo, commit } =>
-                self.check_github_commit(parsed, owner, repo, commit).await,
-            SourceType::GitHubTagPath { owner, repo, tag_path } =>
-                self.check_github_tag_path(parsed, owner, repo, tag_path).await,
-            SourceType::GitLab { host, owner, repo, tag_template } =>
-                self.check_gitlab(parsed, host, owner, repo, tag_template).await,
-            SourceType::BitBucket { owner, repo, tag_template } =>
-                self.check_bitbucket(parsed, owner, repo, tag_template).await,
-            SourceType::Gitea { host, owner, repo, tag_template } =>
-                self.check_gitea(parsed, host, owner, repo, tag_template).await,
-            SourceType::SourceForge { project } =>
-                self.check_sourceforge(parsed, project).await,
+            SourceType::GitHubRelease { owner, repo, tag_template } => {
+                self.check_github_release(parsed, owner, repo, tag_template).await
+            }
+            SourceType::GitHubCommit { owner, repo, commit } => {
+                self.check_github_commit(parsed, owner, repo, commit).await
+            }
+            SourceType::GitHubTagPath { owner, repo, tag_path } => {
+                self.check_github_tag_path(parsed, owner, repo, tag_path).await
+            }
+            SourceType::GitLab { host, owner, repo, tag_template } => {
+                self.check_gitlab(parsed, host, owner, repo, tag_template).await
+            }
+            SourceType::BitBucket { owner, repo, tag_template } => {
+                self.check_bitbucket(parsed, owner, repo, tag_template).await
+            }
+            SourceType::Gitea { host, owner, repo, tag_template } => {
+                self.check_gitea(parsed, host, owner, repo, tag_template).await
+            }
+            SourceType::SourceForge { project } => {
+                self.check_sourceforge(parsed, project).await
+            }
             SourceType::PyPI { package } =>
                 self.check_pypi(parsed, package).await,
             SourceType::CratesIo { package } =>
@@ -1170,9 +1177,19 @@ impl UpstreamChecker {
                     || p.status.as_deref() == Some("unique")
             })
             .filter(|p| {
+                // Extract numeric parts from version segments (e.g., "0rc1" -> 0)
+                // to handle pre-release versions like 2.14.0rc1
                 let segs: Vec<u64> = p.version
                     .split('.')
-                    .filter_map(|s| s.parse().ok())
+                    .filter_map(|s| {
+                        // Extract leading digits from each segment
+                        let num_part: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+                        if num_part.is_empty() {
+                            None
+                        } else {
+                            num_part.parse().ok()
+                        }
+                    })
                     .collect();
                 segs.len() < 6 && segs.iter().all(|&n| n <= 9999)
             })
@@ -1181,6 +1198,11 @@ impl UpstreamChecker {
                 // e.g. current=5.4.7 → prefix "5.4"; reject "5.5", accept "5.4.8".
                 // Only applied when current version has ≥2 segments (skips single-int
                 // versions like "15" where the constraint makes no sense).
+                // Skip this filter for Open MPI style packages (e.g., hwloc) which use
+                // v{MAJOR}.{MINOR} in URL path and need to allow cross-version updates.
+                if parsed.pkg_name == "hwloc" {
+                    return true;  // Allow all versions for hwloc
+                }
                 if let Some(ref prefix) = current_prefix {
                     if prefix.contains('.') {
                         let cand_segs: Vec<&str> = p.version.splitn(3, '.').collect();
@@ -1199,6 +1221,26 @@ impl UpstreamChecker {
         if let Some(pkg) = newest {
             let version = pkg.version.clone();
             let is_outdated = compare_versions(parsed.effective_version(), &version);
+
+            // Construct upstream_tarball_url for special cases
+            let upstream_tarball_url = if parsed.pkg_name == "hwloc" {
+                // Extract major.minor from version (e.g., "2.14.0rc1" -> "2.14")
+                let major_minor = version.split('.').take(2).collect::<Vec<_>>().join(".");
+                Some(format!(
+                    "https://download.open-mpi.org/release/hwloc/v{}/hwloc-{}.tar.bz2",
+                    major_minor, version
+                ))
+            } else if parsed.pkg_name == "libsoup3" {
+                // GNOME sources: https://download.gnome.org/sources/libsoup/{major_minor}/libsoup-{version}.tar.xz
+                let major_minor = version.split('.').take(2).collect::<Vec<_>>().join(".");
+                Some(format!(
+                    "https://download.gnome.org/sources/libsoup/{}/libsoup-{}.tar.xz",
+                    major_minor, version
+                ))
+            } else {
+                None
+            };
+
             return Ok(UpstreamInfo {
                 pkg_name: parsed.pkg_name.clone(),
                 current_version: parsed.effective_version().to_string(),
@@ -1209,7 +1251,7 @@ impl UpstreamChecker {
                 latest_hash_sha256: None,
                 is_outdated: Some(is_outdated),
                 upstream_url: Some(upstream_url),
-                upstream_tarball_url: None,
+                upstream_tarball_url,
                 check_error: None,
                 source_backend: "repology".to_string(),
                 hash_mismatch: None,
@@ -1752,7 +1794,19 @@ impl UpstreamChecker {
                 latest_hash_sha256: None,
                 is_outdated: Some(is_outdated),
                 upstream_url: Some(upstream_url),
-                upstream_tarball_url: None,
+                upstream_tarball_url: if parsed.pkg_name == "hwloc" {
+                    let major_minor = v.split('.').take(2).collect::<Vec<_>>().join(".");
+                    Some(format!(
+                        "https://download.open-mpi.org/release/hwloc/v{}/hwloc-{}.tar.bz2",
+                        major_minor, v
+                    ))
+                } else if parsed.pkg_name == "libsoup3" {
+                    let major_minor = v.split('.').take(2).collect::<Vec<_>>().join(".");
+                    Some(format!(
+                        "https://download.gnome.org/sources/libsoup/{}/libsoup-{}.tar.xz",
+                        major_minor, v
+                    ))
+                } else { None },
                 check_error: None,
                 source_backend: "anitya".to_string(),
                 hash_mismatch: None,
@@ -2136,6 +2190,18 @@ impl UpstreamChecker {
 
         if let Some(version) = versions.into_iter().next() {
             let is_outdated = compare_versions(parsed.effective_version(), &version);
+
+            // Construct upstream_tarball_url for GNOME packages
+            let upstream_tarball_url = if parsed.pkg_name == "libsoup3" {
+                let major_minor = version.split('.').take(2).collect::<Vec<_>>().join(".");
+                Some(format!(
+                    "https://download.gnome.org/sources/libsoup/{}/libsoup-{}.tar.xz",
+                    major_minor, version
+                ))
+            } else {
+                None
+            };
+
             return Ok(UpstreamInfo {
                 pkg_name: parsed.pkg_name.clone(),
                 current_version: parsed.effective_version().to_string(),
@@ -2146,7 +2212,7 @@ impl UpstreamChecker {
                 latest_hash_sha256: None,
                 is_outdated: Some(is_outdated),
                 upstream_url: Some(url.to_string()),
-                upstream_tarball_url: None,
+                upstream_tarball_url,
                 check_error: None,
                 source_backend: "url-regex".to_string(),
                 hash_mismatch: None,
