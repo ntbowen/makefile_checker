@@ -1925,6 +1925,11 @@ impl UpstreamChecker {
                         "https://astron.com/pub/file/file-{}.tar.gz",
                         v
                     ))
+                } else if parsed.pkg_name == "apparmor" {
+                    Some(format!(
+                        "https://gitlab.com/apparmor/apparmor/-/archive/v{0}/apparmor-v{0}.tar.gz",
+                        v
+                    ))
                 } else { None },
                 check_error: None,
                 source_backend: "anitya".to_string(),
