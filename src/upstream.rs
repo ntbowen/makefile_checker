@@ -308,6 +308,67 @@ impl UpstreamChecker {
     }
 
     // Check Debian pool directory directly for packages like wakeonlan
+    // Check coturn versions from GitHub releases, filtering out docker tags
+    async fn check_coturn(&self, parsed: &ParsedMakefile) -> Result<UpstreamInfo> {
+        let pkg_name = &parsed.pkg_name;
+        let owner = "coturn";
+        let repo = "coturn";
+        let tag_template = crate::makefile_parser::TagTemplate::Plain;
+        
+        let url = format!("https://api.github.com/repos/{}/{}/releases", owner, repo);
+
+        let resp = self.github_client
+            .get(&url)
+            .header("User-Agent", "makefile_checker")
+            .send().await.context("fetch GitHub releases")?
+            .error_for_status().context("GitHub releases HTTP error")?
+            .json::<Vec<GithubRelease>>().await.context("parse GitHub releases JSON")?;
+
+        // Filter out docker tags and pre-releases, keep only plain version tags like "4.12.0"
+        let versions: Vec<String> = resp.iter()
+            .filter(|r| !r.prerelease && !r.draft)
+            .filter(|r| {
+                let tag = r.tag_name.trim_start_matches('v');
+                // Filter out docker tags (e.g., "docker/4.12.0-r0")
+                !tag.contains("docker/") && !tag.contains("/")
+            })
+            .map(|r| r.tag_name.trim_start_matches('v').to_string())
+            .collect();
+
+        if versions.is_empty() {
+            return Err(anyhow::anyhow!("no suitable release found for coturn"));
+        }
+
+        let version = versions.iter().max_by(|a, b| version_cmp(a, b)).unwrap().clone();
+
+        let tag = format!("{}", version);
+        let upstream_url = format!("https://github.com/{}/{}/releases/tag/{}", owner, repo, tag);
+        let tarball_url = format!("https://codeload.github.com/{}/{}/tar.gz/{}?", owner, repo, tag);
+
+        let is_outdated = compare_versions(parsed.effective_version(), &version);
+
+        Ok(UpstreamInfo {
+            pkg_name: parsed.pkg_name.clone(),
+            current_version: parsed.pkg_version.clone(),
+            latest_version: Some(version.clone()),
+            latest_tag: Some(version.clone()),
+            latest_commit: None,
+            upstream_commit: None,
+            latest_hash_sha256: None,
+            is_outdated: Some(is_outdated),
+            upstream_url: Some(upstream_url.clone()),
+            upstream_tarball_url: Some(tarball_url),
+            check_error: None,
+            source_backend: "github".to_string(),
+            hash_mismatch: None,
+            write_pkg_version: Some(version),
+            write_pkg_source_version: None,
+            write_pkg_source_date: None,
+            format_mismatch: false,
+            is_newer: false,
+        })
+    }
+
     async fn check_debian_pool(&self, parsed: &ParsedMakefile) -> Result<UpstreamInfo> {
         let pkg_name = &parsed.pkg_name;
         
@@ -389,9 +450,7 @@ impl UpstreamChecker {
 
         let upstream_url = format!("https://waterlan.home.xs4all.nl/dos2unix/dos2unix-{}.tar.gz", version);
 
-        // Compare versions to determine if outdated
-        let current = &parsed.pkg_version;
-        let is_newer = version_cmp(&version, current) == std::cmp::Ordering::Greater;
+        let is_outdated = compare_versions(parsed.effective_version(), &version);
 
         Ok(UpstreamInfo {
             pkg_name: parsed.pkg_name.clone(),
@@ -401,7 +460,7 @@ impl UpstreamChecker {
             latest_commit: None,
             upstream_commit: None,
             latest_hash_sha256: None,
-            is_outdated: Some(is_newer),
+            is_outdated: Some(is_outdated),
             upstream_url: Some(upstream_url.clone()),
             upstream_tarball_url: Some(upstream_url.clone()),
             check_error: None,
@@ -411,7 +470,7 @@ impl UpstreamChecker {
             write_pkg_source_version: None,
             write_pkg_source_date: None,
             format_mismatch: false,
-            is_newer,
+            is_newer: false,
         })
     }
 
@@ -476,6 +535,12 @@ impl UpstreamChecker {
 
         if parsed.pkg_name == "dos2unix" {
             return self.check_dos2unix(parsed).await;
+        }
+
+        // For coturn, use GitHub releases but filter out docker tags
+        // Docker tags like "docker/4.12.0-r0" are not the target, we want "4.12.0"
+        if parsed.pkg_name == "coturn" {
+            return self.check_coturn(parsed).await;
         }
 
         let result = match &parsed.source_type {
