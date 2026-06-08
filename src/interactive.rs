@@ -862,18 +862,21 @@ async fn run_check(config: &Config, lang: Lang) -> Result<()> {
                                 unreachable!()
                             }
                         } else {
-                            // Standard URL construction
-                            let base_url = match parsed.source_url.as_deref() {
+                            // Standard URL construction - prioritize upstream_tarball_url if available
+                            let base_url = match info.upstream_tarball_url.as_deref() {
                                 Some(u) => u,
-                                None => match info.upstream_url.as_deref() {
+                                None => match parsed.source_url.as_deref() {
                                     Some(u) => u,
-                                    None => {
-                                        println!(
-                                            "  {:<32}  {}",
-                                            pkg.yellow(),
-                                            HASH_FETCH_NO_URL.get(lang).dimmed()
-                                        );
-                                        continue;
+                                    None => match info.upstream_url.as_deref() {
+                                        Some(u) => u,
+                                        None => {
+                                            println!(
+                                                "  {:<32}  {}",
+                                                pkg.yellow(),
+                                                HASH_FETCH_NO_URL.get(lang).dimmed()
+                                            );
+                                            continue;
+                                        }
                                     }
                                 }
                             };

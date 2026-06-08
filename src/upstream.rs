@@ -369,6 +369,56 @@ impl UpstreamChecker {
         })
     }
 
+    // Check iksemel versions from GitHub commits (no releases/tags available)
+    // Use latest commit SHA as version since Google Code Archive is outdated
+    async fn check_iksemel(&self, parsed: &ParsedMakefile) -> Result<UpstreamInfo> {
+        let owner = "meduketto";
+        let repo = "iksemel";
+        
+        // Get latest commit from GitHub
+        let url = format!("https://api.github.com/repos/{}/{}/commits?per_page=1", owner, repo);
+        
+        let resp = self.github_client
+            .get(&url)
+            .header("User-Agent", "makefile_checker")
+            .send().await.context("fetch GitHub commits")?
+            .error_for_status().context("GitHub commits HTTP error")?
+            .json::<Vec<GithubCommit>>().await.context("parse GitHub commits JSON")?;
+
+        let commit = resp.first()
+            .ok_or_else(|| anyhow::anyhow!("no commits found for iksemel"))?;
+        
+        let commit_sha = &commit.sha;
+        let short_sha = &commit_sha[..7]; // Use first 7 chars as version
+
+        let upstream_url = format!("https://github.com/{}/{}/commit/{}", owner, repo, commit_sha);
+        let tarball_url = format!("https://codeload.github.com/{}/{}/tar.gz/{}?", owner, repo, commit_sha);
+
+        // For commit-based source, always mark as needing update since we can't compare versions
+        let is_outdated = true;
+
+        Ok(UpstreamInfo {
+            pkg_name: parsed.pkg_name.clone(),
+            current_version: parsed.pkg_version.clone(),
+            latest_version: Some(short_sha.to_string()),
+            latest_tag: Some(commit_sha.clone()),
+            latest_commit: Some(commit_sha.clone()),
+            upstream_commit: Some(commit_sha.clone()),
+            latest_hash_sha256: None,
+            is_outdated: Some(is_outdated),
+            upstream_url: Some(upstream_url),
+            upstream_tarball_url: Some(tarball_url),
+            check_error: None,
+            source_backend: "github".to_string(),
+            hash_mismatch: None,
+            write_pkg_version: Some(short_sha.to_string()),
+            write_pkg_source_version: Some(commit_sha.clone()),
+            write_pkg_source_date: None,
+            format_mismatch: false,
+            is_newer: false,
+        })
+    }
+
     async fn check_debian_pool(&self, parsed: &ParsedMakefile) -> Result<UpstreamInfo> {
         let pkg_name = &parsed.pkg_name;
         
@@ -541,6 +591,11 @@ impl UpstreamChecker {
         // Docker tags like "docker/4.12.0-r0" are not the target, we want "4.12.0"
         if parsed.pkg_name == "coturn" {
             return self.check_coturn(parsed).await;
+        }
+
+        // For iksemel, use GitHub instead of Google Code Archive (which is outdated)
+        if parsed.pkg_name == "iksemel" {
+            return self.check_iksemel(parsed).await;
         }
 
         let result = match &parsed.source_type {
