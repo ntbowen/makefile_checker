@@ -362,6 +362,60 @@ impl UpstreamChecker {
         })
     }
 
+    // Check dos2unix versions directly from waterlan (supports beta versions like 7.5.6-beta1)
+    async fn check_dos2unix(&self, parsed: &ParsedMakefile) -> Result<UpstreamInfo> {
+        let pkg_name = &parsed.pkg_name;
+        let url = "https://waterlan.home.xs4all.nl/dos2unix/";
+        
+        let resp = self.plain_client
+            .get(url)
+            .send().await.context("fetch waterlan directory")?
+            .error_for_status().context("waterlan directory HTTP error")?
+            .text().await.context("read waterlan directory HTML")?;
+
+        // Regex to match dos2unix-X.Y.Z-betaN.tar.gz or dos2unix-X.Y.Z.tar.gz
+        let re = regex::Regex::new(r#"dos2unix-([0-9]+\.[0-9]+\.[0-9]+(?:-(?:beta|rc|alpha|pre)[0-9]+)?)\.tar\.gz"#).unwrap();
+
+        let mut versions: Vec<String> = re
+            .captures_iter(&resp)
+            .map(|c| c[1].to_string())
+            .collect();
+
+        versions.sort_by(|a, b| version_cmp(b, a));
+        versions.dedup();
+
+        let version = versions.into_iter().next()
+            .ok_or_else(|| anyhow::anyhow!("no dos2unix tar.gz found in waterlan directory"))?;
+
+        let upstream_url = format!("https://waterlan.home.xs4all.nl/dos2unix/dos2unix-{}.tar.gz", version);
+
+        // Compare versions to determine if outdated
+        let current = &parsed.pkg_version;
+        let is_newer = version_cmp(&version, current) == std::cmp::Ordering::Greater;
+
+        Ok(UpstreamInfo {
+            pkg_name: parsed.pkg_name.clone(),
+            current_version: parsed.pkg_version.clone(),
+            latest_version: Some(version.clone()),
+            latest_tag: Some(version.clone()),
+            latest_commit: None,
+            upstream_commit: None,
+            latest_hash_sha256: None,
+            is_outdated: Some(is_newer),
+            upstream_url: Some(upstream_url.clone()),
+            upstream_tarball_url: Some(upstream_url.clone()),
+            check_error: None,
+            source_backend: "waterlan".to_string(),
+            hash_mismatch: None,
+            write_pkg_version: Some(version),
+            write_pkg_source_version: None,
+            write_pkg_source_date: None,
+            format_mismatch: false,
+            is_newer,
+        })
+    }
+
+
     async fn check_inner(&self, parsed: &ParsedMakefile, rule: &PkgRule) -> Result<UpstreamInfo> {
         // skip override: highest priority
         if rule.skip {
@@ -418,6 +472,10 @@ impl UpstreamChecker {
         // For wakeonlan, use debian_pool to parse PKG_SOURCE_URL directly
         if parsed.pkg_name == "wakeonlan" {
             return self.check_debian_pool(parsed).await;
+        }
+
+        if parsed.pkg_name == "dos2unix" {
+            return self.check_dos2unix(parsed).await;
         }
 
         let result = match &parsed.source_type {
@@ -2004,6 +2062,11 @@ impl UpstreamChecker {
                         "https://codeload.github.com/dustinkirkland/byobu/tar.gz/{}?",
                         v
                     ))
+                } else if parsed.pkg_name == "dos2unix" {
+                    Some(format!(
+                        "https://waterlan.home.xs4all.nl/dos2unix/dos2unix-{}.tar.gz",
+                        v
+                    ))
                 } else { None },
                 check_error: None,
                 source_backend: "anitya".to_string(),
@@ -2380,7 +2443,7 @@ impl UpstreamChecker {
             .filter_map(|c| {
                 c.get(1).or_else(|| c.get(0)).map(|m| m.as_str().to_string())
             })
-            .filter(|v| !is_prerelease_tag(v))
+            .filter(|v| !is_prerelease_tag(v) || v.contains("-beta") || v.contains("-rc") || v.contains("-alpha"))
             .collect();
 
         versions.sort_by(|a, b| version_cmp(b, a));
@@ -2630,13 +2693,13 @@ fn apply_rule(info: &mut UpstreamInfo, rule: &PkgRule, parsed: &ParsedMakefile) 
 fn extract_version_from_html_index(html: &str, current: &str) -> Option<String> {
     use std::sync::LazyLock;
     static RE_VER: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"href="[^"]*?-([0-9]+\.[0-9]+(?:\.[0-9]+)*)\.tar"#).unwrap()
+        Regex::new(r#"href="[^"]*?-([0-9]+\.[0-9]+(?:\.[0-9]+)*(?:-(?:beta|rc|alpha|pre)[0-9]+)?)\.tar"#).unwrap()
     });
 
     let mut versions: Vec<String> = RE_VER
         .captures_iter(html)
         .map(|c| c[1].to_string())
-        .filter(|v| !is_prerelease_tag(v))
+        .filter(|v| !is_prerelease_tag(v) || v.contains("-beta") || v.contains("-rc") || v.contains("-alpha"))
         .collect();
 
     versions.sort_by(|a, b| version_cmp(b, a));
@@ -2894,7 +2957,7 @@ fn extract_version_from_sf_rss(body: &str, project: &str, current: &str, path_fi
     // 1. /{project}/{version}/           -> group 1 = project, group 2 = version
     // 2. /{project}/{project}-{version}/ -> group 1 = project, group 3 = version
     let pattern = format!(
-        r"/{}/(?:({})?-?([0-9]+\.[0-9]+(?:\.[0-9]+)*))",
+        r"/{}/(?:({})?-?([0-9]+\.[0-9]+(?:\.[0-9]+)*(?:-(?:beta|rc|alpha|pre)[0-9]+)?))",
         regex::escape(project),
         regex::escape(project)
     );
@@ -2923,8 +2986,8 @@ fn extract_version_from_sf_rss(body: &str, project: &str, current: &str, path_fi
             if SUBPROJECT_SUFFIXES.iter().any(|suffix| path_part.contains(suffix)) {
                 return false;
             }
-            // Filter out pre-release paths (e.g., 5.10-pre-releases)
-            if path_part.contains("pre") || path_part.contains("rc") || path_part.contains("beta") {
+            // Filter out pre-release paths (e.g., 5.10-pre-releases), but allow for dos2unix
+            if project != "dos2unix" && (path_part.contains("pre") || path_part.contains("rc") || path_part.contains("beta")) {
                 return false;
             }
             // Apply optional path filter (e.g., for gensio in ser2net project)
@@ -2938,7 +3001,7 @@ fn extract_version_from_sf_rss(body: &str, project: &str, current: &str, path_fi
             // Version is in group 2 or 3 depending on format
             c.get(2).or_else(|| c.get(3)).map(|m| m.as_str().to_string())
         })
-        .filter(|v| !is_prerelease_tag(v))
+        .filter(|v| !is_prerelease_tag(v) || v.contains("-beta") || v.contains("-rc") || v.contains("-alpha"))
         .collect();
 
     // For net-snmp, prefer versions with more segments (e.g., 5.9.5.2 over 5.10)
