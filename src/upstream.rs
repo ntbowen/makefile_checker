@@ -238,6 +238,61 @@ impl UpstreamChecker {
         Err(last_err)
     }
 
+    // Check Debian pool directory directly for packages like wakeonlan
+    async fn check_debian_pool(&self, parsed: &ParsedMakefile) -> Result<UpstreamInfo> {
+        let pkg_name = &parsed.pkg_name;
+        
+        let pool_url = parsed.source_urls.first()
+            .ok_or_else(|| anyhow::anyhow!("no source URL in Makefile"))?
+            .trim_end_matches('/')
+            .to_string();
+        
+        let resp = self.plain_client
+            .get(&pool_url)
+            .send().await.context("fetch debian pool")?
+            .error_for_status().context("debian pool HTTP error")?
+            .text().await.context("read debian pool HTML")?;
+
+        let re = regex::Regex::new(&format!(
+            r#"{}_([0-9][0-9a-z.]*?)\.orig\.tar\.gz"#,
+            regex::escape(pkg_name)
+        )).unwrap();
+
+        let mut versions: Vec<String> = re.captures_iter(&resp)
+            .filter_map(|cap| cap.get(1).map(|m| m.as_str().to_string()))
+            .collect();
+
+        versions.sort_by(|a, b| version_cmp(b, a));
+        versions.dedup();
+
+        let version = versions.first()
+            .ok_or_else(|| anyhow::anyhow!("no .orig.tar.gz found in debian pool"))?
+            .clone();
+
+        let upstream_url = format!("{}/{}_{}.orig.tar.gz", pool_url, pkg_name, version);
+
+        Ok(UpstreamInfo {
+            pkg_name: parsed.pkg_name.clone(),
+            current_version: parsed.pkg_version.clone(),
+            latest_version: Some(version.clone()),
+            latest_tag: Some(version.clone()),
+            latest_commit: None,
+            upstream_commit: None,
+            latest_hash_sha256: None,
+            is_outdated: Some(version_cmp(&parsed.pkg_version, &version) == std::cmp::Ordering::Less),
+            upstream_url: Some(upstream_url.clone()),
+            upstream_tarball_url: Some(upstream_url.clone()),
+            check_error: None,
+            source_backend: "debian_pool".to_string(),
+            hash_mismatch: None,
+            write_pkg_version: Some(version),
+            write_pkg_source_version: None,
+            write_pkg_source_date: None,
+            format_mismatch: false,
+            is_newer: false,
+        })
+    }
+
     async fn check_inner(&self, parsed: &ParsedMakefile, rule: &PkgRule) -> Result<UpstreamInfo> {
         // skip override: highest priority
         if rule.skip {
@@ -289,6 +344,11 @@ impl UpstreamChecker {
             };
             let tag_template = crate::makefile_parser::TagTemplate::WithV;
             return self.check_gitea(parsed, host, owner, repo, &tag_template).await;
+        }
+
+        // For wakeonlan, use debian_pool to parse PKG_SOURCE_URL directly
+        if parsed.pkg_name == "wakeonlan" {
+            return self.check_debian_pool(parsed).await;
         }
 
         let result = match &parsed.source_type {
