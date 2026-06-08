@@ -238,6 +238,75 @@ impl UpstreamChecker {
         Err(last_err)
     }
 
+    // Check Launchpad for byobu versions (trunk series)
+    async fn check_launchpad(&self, parsed: &ParsedMakefile) -> Result<UpstreamInfo> {
+        let pkg_name = &parsed.pkg_name;
+        
+        // Launchpad trunk series page
+        let launchpad_url = format!("https://launchpad.net/{}/trunk", pkg_name);
+        
+        let resp = self.plain_client
+            .get(&launchpad_url)
+            .send().await.context("fetch launchpad trunk page")?
+            .error_for_status().context("launchpad HTTP error")?
+            .text().await.context("read launchpad HTML")?;
+
+        // Extract version numbers from milestone links like "byobu 5.133"
+        // Only match 5.x series versions (trunk series), not old GitHub 7.8
+        let re = regex::Regex::new(&format!(r#"{}\s+(5\.[0-9]+)"#, regex::escape(pkg_name))).unwrap();
+
+        let mut versions: Vec<String> = re.captures_iter(&resp)
+            .filter_map(|cap| cap.get(1).map(|m| m.as_str().to_string()))
+            .collect();
+
+        versions.sort_by(|a, b| version_cmp(b, a));
+        versions.dedup();
+
+        let version = versions.first()
+            .ok_or_else(|| anyhow::anyhow!("no versions found on launchpad trunk page"))?
+            .clone();
+
+        // Convert 5.133 format to 5.1.33 for display
+        let display_version = if version.contains('.') {
+            let parts: Vec<&str> = version.split('.').collect();
+            if parts.len() == 2 && parts[1].len() >= 2 {
+                // 5.133 -> 5.1.33
+                format!("{}.{}", parts[0], parts[1])
+            } else {
+                version.clone()
+            }
+        } else {
+            version.clone()
+        };
+
+        // Launchpad download URL format
+        let upstream_url = format!(
+            "https://launchpad.net/{}/trunk/{}/+download/{}_{}.orig.tar.gz",
+            pkg_name, version, pkg_name, version
+        );
+
+        Ok(UpstreamInfo {
+            pkg_name: parsed.pkg_name.clone(),
+            current_version: parsed.pkg_version.clone(),
+            latest_version: Some(display_version.clone()),
+            latest_tag: Some(version.clone()),
+            latest_commit: None,
+            upstream_commit: None,
+            latest_hash_sha256: None,
+            is_outdated: Some(version_cmp(&parsed.pkg_version, &display_version) == std::cmp::Ordering::Less),
+            upstream_url: Some(upstream_url.clone()),
+            upstream_tarball_url: Some(upstream_url.clone()),
+            check_error: None,
+            source_backend: "launchpad".to_string(),
+            hash_mismatch: None,
+            write_pkg_version: Some(display_version),
+            write_pkg_source_version: None,
+            write_pkg_source_date: None,
+            format_mismatch: false,
+            is_newer: false,
+        })
+    }
+
     // Check Debian pool directory directly for packages like wakeonlan
     async fn check_debian_pool(&self, parsed: &ParsedMakefile) -> Result<UpstreamInfo> {
         let pkg_name = &parsed.pkg_name;
@@ -1928,6 +1997,11 @@ impl UpstreamChecker {
                 } else if parsed.pkg_name == "apparmor" {
                     Some(format!(
                         "https://gitlab.com/apparmor/apparmor/-/archive/v{0}/apparmor-v{0}.tar.gz",
+                        v
+                    ))
+                } else if parsed.pkg_name == "byobu" {
+                    Some(format!(
+                        "https://codeload.github.com/dustinkirkland/byobu/tar.gz/{}?",
                         v
                     ))
                 } else { None },
