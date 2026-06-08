@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use regex::Regex;
 use serde::Deserialize;
+use sha2::{Sha256, Digest};
 use std::time::Duration;
 
 use crate::config::PkgRule;
@@ -394,6 +395,9 @@ impl UpstreamChecker {
         let upstream_url = format!("https://github.com/{}/{}/commit/{}", owner, repo, commit_sha);
         let tarball_url = format!("https://codeload.github.com/{}/{}/tar.gz/{}?", owner, repo, commit_sha);
 
+        // Download tarball and calculate SHA-256 hash
+        let hash_sha256 = self.calc_tarball_hash(&tarball_url).await.ok();
+
         // For commit-based source, always mark as needing update since we can't compare versions
         let is_outdated = true;
 
@@ -404,7 +408,7 @@ impl UpstreamChecker {
             latest_tag: Some(commit_sha.clone()),
             latest_commit: Some(commit_sha.clone()),
             upstream_commit: Some(commit_sha.clone()),
-            latest_hash_sha256: None,
+            latest_hash_sha256: hash_sha256,
             is_outdated: Some(is_outdated),
             upstream_url: Some(upstream_url),
             upstream_tarball_url: Some(tarball_url),
@@ -471,6 +475,21 @@ impl UpstreamChecker {
             format_mismatch: false,
             is_newer: false,
         })
+    }
+
+    // Helper function to download tarball and calculate SHA-256 hash
+    async fn calc_tarball_hash(&self, url: &str) -> Result<String> {
+        let resp = self.plain_client
+            .get(url)
+            .send().await.context("download tarball for hash")?
+            .error_for_status().context("tarball download HTTP error")?
+            .bytes().await.context("read tarball bytes")?;
+
+        let mut hasher = Sha256::new();
+        hasher.update(&resp);
+        let hash = format!("{:x}", hasher.finalize());
+
+        Ok(hash)
     }
 
     // Check dos2unix versions directly from waterlan (supports beta versions like 7.5.6-beta1)
