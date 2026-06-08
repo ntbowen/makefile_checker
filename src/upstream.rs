@@ -1920,6 +1920,11 @@ impl UpstreamChecker {
                         "https://www.haproxy.org/download/{}/src/haproxy-{}.tar.gz",
                         major_minor, v
                     ))
+                } else if parsed.pkg_name == "file" {
+                    Some(format!(
+                        "https://astron.com/pub/file/file-{}.tar.gz",
+                        v
+                    ))
                 } else { None },
                 check_error: None,
                 source_backend: "anitya".to_string(),
