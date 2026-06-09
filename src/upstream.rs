@@ -436,7 +436,7 @@ impl UpstreamChecker {
         let pkg_name = &parsed.pkg_name;
         
         // Fetch directory listing from official website
-        let url = "https://mmonit.com/monit/dist/"\;
+        let url = "https://mmonit.com/monit/dist/";
         let resp = self.plain_client
             .get(url)
             .send().await.context("fetch monit dist page")?
@@ -554,7 +554,7 @@ impl UpstreamChecker {
         let pkg_name = &parsed.pkg_name;
         
         // Fetch directory listing from Fedora
-        let url = "https://src.fedoraproject.org/repo/pkgs/hfsplus-tools/"\;
+        let url = "https://src.fedoraproject.org/repo/pkgs/hfsplus-tools/";
         let resp = self.plain_client
             .get(url)
             .send().await.context("fetch hfsprogs page")?
@@ -607,9 +607,111 @@ impl UpstreamChecker {
         })
     }
 
+    // Check mc (Midnight Commander) versions from GitHub releases
+    // mc Makefile uses osuosl.org mirror but upstream is on GitHub
+    async fn check_mc(&self, parsed: &ParsedMakefile) -> Result<UpstreamInfo> {
+        let owner = "MidnightCommander";
+        let repo = "mc";
+
+        let url = format!("https://api.github.com/repos/{}/{}/releases/latest", owner, repo);
+
+        let resp = self.github_client
+            .get(&url)
+            .header("User-Agent", "makefile_checker")
+            .send().await.context("fetch mc GitHub release")?
+            .error_for_status().context("mc GitHub HTTP error")?
+            .json::<GithubRelease>().await.context("parse mc GitHub JSON")?;
+
+        // Extract version from tag (e.g., "4.8.33" from "v4.8.33" or "4.8.33")
+        let version = resp.tag_name.trim_start_matches('v').to_string();
+
+        let upstream_url = format!("https://github.com/{}/{}/releases/tag/{}", owner, repo, resp.tag_name);
+        let tarball_url = format!("https://github.com/{}/{}/archive/refs/tags/{}.tar.gz", owner, repo, resp.tag_name);
+
+        let is_outdated = compare_versions(parsed.effective_version(), &version);
+
+        Ok(UpstreamInfo {
+            pkg_name: parsed.pkg_name.clone(),
+            current_version: parsed.pkg_version.clone(),
+            latest_version: Some(version.clone()),
+            latest_tag: Some(resp.tag_name.clone()),
+            latest_commit: None,
+            upstream_commit: None,
+            latest_hash_sha256: None,
+            is_outdated: Some(is_outdated),
+            upstream_url: Some(upstream_url),
+            upstream_tarball_url: Some(tarball_url),
+            check_error: None,
+            source_backend: "github".to_string(),
+            hash_mismatch: None,
+            write_pkg_version: Some(version),
+            write_pkg_source_version: None,
+            write_pkg_source_date: None,
+            format_mismatch: false,
+            is_newer: false,
+        })
+    }
+
+    // Generic directory listing handler for HTTP directory sources
+    async fn check_directory_listing(
+        &self,
+        parsed: &ParsedMakefile,
+        base_url: &str,
+    ) -> Result<UpstreamInfo> {
+        let pkg_name = &parsed.pkg_name;
+
+        let resp = self.plain_client
+            .get(base_url)
+            .send().await.context("fetch directory listing")?
+            .error_for_status().context("directory listing HTTP error")?
+            .text().await.context("read directory listing HTML")?;
+
+        // Pattern: {name}-{version}.tar.{ext}
+        let re = regex::Regex::new(&format!(
+            r"{}-([0-9]+\.[0-9]+(?:\.[0-9]+)?)\.tar\.",
+            regex::escape(pkg_name)
+        )).unwrap();
+
+        let mut versions: Vec<String> = re.captures_iter(&resp)
+            .filter_map(|cap| cap.get(1).map(|m| m.as_str().to_string()))
+            .collect();
+
+        if versions.is_empty() {
+            return Err(anyhow::anyhow!("no versions found for {}", pkg_name));
+        }
+
+        versions.sort_by(|a, b| version_cmp(b, a));
+        versions.dedup();
+
+        let version = versions[0].clone();
+        let tarball_url = format!("{}{}-{}.tar.gz", base_url, pkg_name, version);
+        let is_outdated = compare_versions(parsed.effective_version(), &version);
+
+        Ok(UpstreamInfo {
+            pkg_name: parsed.pkg_name.clone(),
+            current_version: parsed.pkg_version.clone(),
+            latest_version: Some(version.clone()),
+            latest_tag: Some(version.clone()),
+            latest_commit: None,
+            upstream_commit: None,
+            latest_hash_sha256: None,
+            is_outdated: Some(is_outdated),
+            upstream_url: Some(base_url.to_string()),
+            upstream_tarball_url: Some(tarball_url),
+            check_error: None,
+            source_backend: "directory-listing".to_string(),
+            hash_mismatch: None,
+            write_pkg_version: Some(version),
+            write_pkg_source_version: None,
+            write_pkg_source_date: None,
+            format_mismatch: false,
+            is_newer: false,
+        })
+    }
+
     async fn check_debian_pool(&self, parsed: &ParsedMakefile) -> Result<UpstreamInfo> {
         let pkg_name = &parsed.pkg_name;
-        
+
         let pool_url = parsed.source_urls.first()
             .ok_or_else(|| anyhow::anyhow!("no source URL in Makefile"))?
             .trim_end_matches('/')
@@ -830,6 +932,11 @@ impl UpstreamChecker {
             return self.check_hfsprogs(parsed).await;
         }
 
+        // For mc (Midnight Commander), use GitHub instead of osuosl mirror
+        if parsed.pkg_name == "mc" {
+            return self.check_mc(parsed).await;
+        }
+
         let result = match &parsed.source_type {
             SourceType::GitHubRelease { owner, repo, tag_template } => {
                 self.check_github_release(parsed, owner, repo, tag_template).await
@@ -911,6 +1018,8 @@ impl UpstreamChecker {
             },
             SourceType::CustomUrl { url } =>
                 Ok(self.unknown_info_with_url(parsed, "custom-url", url)),
+            SourceType::DirectoryListing { base_url, pattern: _ } =>
+                self.check_directory_listing(parsed, base_url).await,
             SourceType::Unknown => Ok(self.unknown_info(parsed, "unknown source")),
         };
 

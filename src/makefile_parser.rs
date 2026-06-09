@@ -135,6 +135,12 @@ pub enum SourceType {
     CustomUrl {
         url: String,
     },
+    /// Generic HTTP directory listing (e.g., mmonit.com, waterlan, gstreamer)
+    DirectoryListing {
+        base_url: String,
+        /// Pattern to match filenames, e.g., "{name}-{version}.tar.gz"
+        pattern: String,
+    },
     Unknown,
 }
 
