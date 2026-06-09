@@ -823,6 +823,131 @@ impl UpstreamChecker {
         })
     }
 
+    // Check ovpn-dco versions from OpenVPN releases
+    // Uses date suffix format: ovpn-backports-7.0.0.YYYYMMDD.tar.gz
+    async fn check_ovpn_dco(&self, parsed: &ParsedMakefile) -> Result<UpstreamInfo> {
+        let base_url = "https://build.openvpn.net/downloads/releases/";
+
+        let resp = self.plain_client
+            .get(base_url)
+            .send().await.context("fetch ovpn-dco directory listing")?
+            .error_for_status().context("ovpn-dco HTTP error")?
+            .text().await.context("read ovpn-dco HTML")?;
+
+        // Pattern: ovpn-backports-X.Y.Z.YYYYMMDD.tar.gz
+        let re = regex::Regex::new(r"ovpn-backports-([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)\.tar\.gz").unwrap();
+
+        let mut versions: Vec<(String, String)> = re.captures_iter(&resp)
+            .filter_map(|cap| {
+                let version = cap.get(1)?;
+                let tarball = format!("ovpn-backports-{}.tar.gz", version.as_str());
+                Some((version.as_str().to_string(), tarball))
+            })
+            .collect();
+
+        if versions.is_empty() {
+            return Err(anyhow::anyhow!("no ovpn-backports versions found"));
+        }
+
+        // Sort by version (includes date), newest first
+        versions.sort_by(|a, b| version_cmp(&b.0, &a.0));
+        versions.dedup_by(|a, b| a.0 == b.0);
+
+        let (version, tarball) = &versions[0];
+        let tarball_url = format!("{}{}", base_url, tarball);
+        let is_outdated = compare_versions(parsed.effective_version(), version);
+
+        Ok(UpstreamInfo {
+            pkg_name: parsed.pkg_name.clone(),
+            current_version: parsed.pkg_version.clone(),
+            latest_version: Some(version.clone()),
+            latest_tag: Some(tarball.clone()),
+            latest_commit: None,
+            upstream_commit: None,
+            latest_hash_sha256: None,
+            is_outdated: Some(is_outdated),
+            upstream_url: Some(base_url.to_string()),
+            upstream_tarball_url: Some(tarball_url),
+            check_error: None,
+            source_backend: "openvpn-releases".to_string(),
+            hash_mismatch: None,
+            write_pkg_version: Some(version.clone()),
+            write_pkg_source_version: None,
+            write_pkg_source_date: None,
+            format_mismatch: false,
+            is_newer: false,
+        })
+    }
+
+    // Check lua-rings versions from GitHub tags
+    // Handles inconsistent tag formats: v_1_3_0, v1.2.3, etc
+    async fn check_lua_rings(&self, parsed: &ParsedMakefile) -> Result<UpstreamInfo> {
+        let owner = "keplerproject";
+        let repo = "rings";
+        let url = format!("https://api.github.com/repos/{}/{}/tags", owner, repo);
+
+        let resp = self.github_client
+            .get(&url)
+            .header("User-Agent", "makefile_checker")
+            .send().await.context("fetch lua-rings tags")?
+            .error_for_status().context("lua-rings HTTP error")?
+            .json::<Vec<GithubTag>>().await.context("parse lua-rings JSON")?;
+
+        // Normalize various tag formats to standard version
+        // Handles: v_1_3_0 -> 1.3.0, v1.2.3 -> 1.2.3, 1_2_3 -> 1.2.3
+        fn normalize_tag(tag: &str) -> Option<String> {
+            // Remove v/V prefix
+            let cleaned = tag.trim_start_matches(|c: char| c == 'v' || c == 'V');
+            // Replace underscores with dots and trim any leading dots
+            let version = cleaned.replace('_', ".").trim_start_matches('.').to_string();
+            if version.chars().all(|c| c.is_ascii_digit() || c == '.') && version.contains('.') {
+                Some(version)
+            } else {
+                None
+            }
+        }
+
+        let mut versions: Vec<(String, String)> = resp
+            .into_iter()
+            .filter_map(|tag| {
+                normalize_tag(&tag.name).map(|v| (v, tag.name.clone()))
+            })
+            .collect();
+
+        if versions.is_empty() {
+            return Err(anyhow::anyhow!("no lua-rings versions found"));
+        }
+
+        versions.sort_by(|a, b| version_cmp(&b.0, &a.0));
+        versions.dedup_by(|a, b| a.0 == b.0);
+
+        let (version, tag_name) = &versions[0];
+        let upstream_url = format!("https://github.com/{}/{}/releases/tag/{}/", owner, repo, tag_name);
+        let tarball_url = format!("https://github.com/{}/{}/archive/refs/tags/{}.tar.gz", owner, repo, tag_name);
+        let is_outdated = compare_versions(parsed.effective_version(), version);
+
+        Ok(UpstreamInfo {
+            pkg_name: parsed.pkg_name.clone(),
+            current_version: parsed.pkg_version.clone(),
+            latest_version: Some(version.clone()),
+            latest_tag: Some(tag_name.clone()),
+            latest_commit: None,
+            upstream_commit: None,
+            latest_hash_sha256: None,
+            is_outdated: Some(is_outdated),
+            upstream_url: Some(upstream_url),
+            upstream_tarball_url: Some(tarball_url),
+            check_error: None,
+            source_backend: "github-tags".to_string(),
+            hash_mismatch: None,
+            write_pkg_version: Some(version.clone()),
+            write_pkg_source_version: None,
+            write_pkg_source_date: None,
+            format_mismatch: false,
+            is_newer: false,
+        })
+    }
+
     // Helper function to download tarball and calculate SHA-256 hash
     // Uses streaming to handle large files (e.g., llvm which is hundreds of MB)
     async fn calc_tarball_hash(&self, url: &str, pkg_name: &str) -> Result<String> {
@@ -1007,6 +1132,16 @@ impl UpstreamChecker {
         // For mc (Midnight Commander), use GitHub instead of osuosl mirror
         if parsed.pkg_name == "mc" {
             return self.check_mc(parsed).await;
+        }
+
+        // For ovpn-dco, handle special version format with date suffix
+        if parsed.pkg_name == "ovpn-backports" || parsed.folder_name == "ovpn-dco" {
+            return self.check_ovpn_dco(parsed).await;
+        }
+
+        // For lua-rings, handle inconsistent tag formats (v_1_3_0, v1.2.3, etc)
+        if parsed.pkg_name == "lua-rings" {
+            return self.check_lua_rings(parsed).await;
         }
 
         let result = match &parsed.source_type {
@@ -2222,11 +2357,15 @@ impl UpstreamChecker {
         // Scoped packages like @azure/event-hubs need the slash percent-encoded
         // in the registry URL: registry.npmjs.org/@azure%2Fevent-hubs/latest
         let pkg_encoded = pkg.replacen('/', "%2F", 1);
-        let api_url = format!("{}/{}/latest", registry_base, pkg_encoded);
+        let api_url = format!("{}/{}", registry_base, pkg_encoded);
         let upstream_url = format!("https://www.npmjs.com/package/{}", pkg);
 
         #[derive(Deserialize)]
-        struct NpmResp { version: String }
+        struct NpmResp { 
+            #[serde(rename = "dist-tags")]
+            dist_tags: Option<std::collections::HashMap<String, String>>,
+            versions: Option<std::collections::HashMap<String, serde_json::Value>>,
+        }
 
         let resp: NpmResp = self
             .plain_client
@@ -2235,7 +2374,18 @@ impl UpstreamChecker {
             .error_for_status().context("npm HTTP error")?
             .json().await.context("parse npm JSON")?;
 
-        let version = resp.version;
+        // Find the max version from all available versions
+        let version = resp.versions
+            .and_then(|v| {
+                let mut versions: Vec<String> = v.keys().cloned().collect();
+                versions.sort_by(|a, b| version_cmp(b, a));
+                versions.first().cloned()
+            })
+            .or_else(|| {
+                // Fallback to latest tag if versions list is empty
+                resp.dist_tags.and_then(|tags| tags.get("latest").cloned())
+            })
+            .unwrap_or_default();
         let is_outdated = compare_versions(parsed.effective_version(), &version);
 
         Ok(UpstreamInfo {
