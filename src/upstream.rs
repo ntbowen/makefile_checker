@@ -111,11 +111,19 @@ struct GitLabCommit {
 #[derive(Debug, Deserialize)]
 struct PyPIResponse {
     info: PyPIInfo,
+    urls: Vec<PyPIUrl>,
 }
 
 #[derive(Debug, Deserialize)]
 struct PyPIInfo {
     version: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct PyPIUrl {
+    url: String,
+    filename: String,
+    packagetype: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -396,7 +404,7 @@ impl UpstreamChecker {
         let tarball_url = format!("https://codeload.github.com/{}/{}/tar.gz/{}?", owner, repo, commit_sha);
 
         // Download tarball and calculate SHA-256 hash
-        let hash_sha256 = self.calc_tarball_hash(&tarball_url).await.ok();
+        let hash_sha256 = self.calc_tarball_hash(&tarball_url, "iksemel").await.ok();
 
         // For commit-based source, always mark as needing update since we can't compare versions
         let is_outdated = true;
@@ -417,6 +425,182 @@ impl UpstreamChecker {
             hash_mismatch: None,
             write_pkg_version: Some(short_sha.to_string()),
             write_pkg_source_version: Some(commit_sha.clone()),
+            write_pkg_source_date: None,
+            format_mismatch: false,
+            is_newer: false,
+        })
+    }
+
+    // Check monit versions from official website
+    async fn check_monit(&self, parsed: &ParsedMakefile) -> Result<UpstreamInfo> {
+        let pkg_name = &parsed.pkg_name;
+        
+        // Fetch directory listing from official website
+        let url = "https://mmonit.com/monit/dist/"\;
+        let resp = self.plain_client
+            .get(url)
+            .send().await.context("fetch monit dist page")?
+            .error_for_status().context("monit dist HTTP error")?
+            .text().await.context("read monit dist HTML")?;
+
+        // Parse versions from HTML links like "monit-5.35.2.tar.gz"
+        let re = regex::Regex::new(r"monit-([0-9]+\.[0-9]+\.[0-9]+)\.tar\.gz").unwrap();
+        
+        let mut versions: Vec<String> = re.captures_iter(&resp)
+            .filter_map(|cap| cap.get(1).map(|m| m.as_str().to_string()))
+            .collect();
+
+        if versions.is_empty() {
+            return Err(anyhow::anyhow!("no monit versions found"));
+        }
+
+        versions.sort_by(|a, b| version_cmp(b, a));
+        versions.dedup();
+        
+        let version = versions[0].clone();
+
+        let upstream_url = format!("https://mmonit.com/monit/dist/monit-{}.tar.gz", version);
+        let tarball_url = upstream_url.clone();
+
+        let is_outdated = compare_versions(parsed.effective_version(), &version);
+
+        Ok(UpstreamInfo {
+            pkg_name: parsed.pkg_name.clone(),
+            current_version: parsed.pkg_version.clone(),
+            latest_version: Some(version.clone()),
+            latest_tag: Some(version.clone()),
+            latest_commit: None,
+            upstream_commit: None,
+            latest_hash_sha256: None,
+            is_outdated: Some(is_outdated),
+            upstream_url: Some(upstream_url),
+            upstream_tarball_url: Some(tarball_url),
+            check_error: None,
+            source_backend: "mmonit".to_string(),
+            hash_mismatch: None,
+            write_pkg_version: Some(version),
+            write_pkg_source_version: None,
+            write_pkg_source_date: None,
+            format_mismatch: false,
+            is_newer: false,
+        })
+    }
+
+    // Check gstreamer packages from freedesktop.org
+    async fn check_gstreamer(&self, parsed: &ParsedMakefile) -> Result<UpstreamInfo> {
+        let pkg_name = &parsed.pkg_name;
+        
+        // Map OpenWrt package name to upstream name
+        // gst1-libav -> gst-libav, gst1-plugins-good -> gst-plugins-good
+        let upstream_pkg = pkg_name.replace("gst1-", "gst-");
+        
+        // Fetch directory listing from gstreamer
+        let url = format!("https://gstreamer.freedesktop.org/src/{}/", upstream_pkg);
+        let resp = self.plain_client
+            .get(&url)
+            .send().await.context("fetch gstreamer src page")?
+            .error_for_status().context("gstreamer src HTTP error")?
+            .text().await.context("read gstreamer src HTML")?;
+
+        // Parse versions from HTML links like "gst-libav-1.29.1.tar.xz"
+        let re = regex::Regex::new(&format!(
+            r"{}-([0-9]+\.[0-9]+\.[0-9]+)\.tar\.xz",
+            regex::escape(&upstream_pkg)
+        )).unwrap();
+        
+        let mut versions: Vec<String> = re.captures_iter(&resp)
+            .filter_map(|cap| cap.get(1).map(|m| m.as_str().to_string()))
+            .collect();
+
+        if versions.is_empty() {
+            return Err(anyhow::anyhow!("no gstreamer versions found for {}", pkg_name));
+        }
+
+        versions.sort_by(|a, b| version_cmp(b, a));
+        versions.dedup();
+        
+        let version = versions[0].clone();
+
+        let upstream_url = format!("https://gstreamer.freedesktop.org/src/{}/{}-{}.tar.xz", 
+            upstream_pkg, upstream_pkg, version);
+        let tarball_url = upstream_url.clone();
+
+        let is_outdated = compare_versions(parsed.effective_version(), &version);
+
+        Ok(UpstreamInfo {
+            pkg_name: parsed.pkg_name.clone(),
+            current_version: parsed.pkg_version.clone(),
+            latest_version: Some(version.clone()),
+            latest_tag: Some(version.clone()),
+            latest_commit: None,
+            upstream_commit: None,
+            latest_hash_sha256: None,
+            is_outdated: Some(is_outdated),
+            upstream_url: Some(upstream_url),
+            upstream_tarball_url: Some(tarball_url),
+            check_error: None,
+            source_backend: "gstreamer".to_string(),
+            hash_mismatch: None,
+            write_pkg_version: Some(version),
+            write_pkg_source_version: None,
+            write_pkg_source_date: None,
+            format_mismatch: false,
+            is_newer: false,
+        })
+    }
+
+    // Check hfsprogs versions from Fedora src repo
+    async fn check_hfsprogs(&self, parsed: &ParsedMakefile) -> Result<UpstreamInfo> {
+        let pkg_name = &parsed.pkg_name;
+        
+        // Fetch directory listing from Fedora
+        let url = "https://src.fedoraproject.org/repo/pkgs/hfsplus-tools/"\;
+        let resp = self.plain_client
+            .get(url)
+            .send().await.context("fetch hfsprogs page")?
+            .error_for_status().context("hfsprogs HTTP error")?
+            .text().await.context("read hfsprogs HTML")?;
+
+        // Parse versions from directory entries like "diskdev_cmds-540.1.linux3/"
+        // hfsprogs uses PKG_REAL_VERSION which contains the real version with "linux" suffix
+        let re = regex::Regex::new(r"diskdev_cmds-([0-9]+\.[0-9]+\.linux[0-9]+)/").unwrap();
+        
+        let mut versions: Vec<String> = re.captures_iter(&resp)
+            .filter_map(|cap| cap.get(1).map(|m| m.as_str().to_string()))
+            .collect();
+
+        if versions.is_empty() {
+            return Err(anyhow::anyhow!("no hfsprogs versions found"));
+        }
+
+        versions.sort_by(|a, b| version_cmp(b, a));
+        versions.dedup();
+        
+        let version_real = versions[0].clone();
+        // Remove "linux" suffix to get the effective version for comparison
+        let version = version_real.replace("linux", "");
+
+        let upstream_url = format!("https://src.fedoraproject.org/repo/pkgs/hfsplus-tools/diskdev_cmds-{}/", version_real);
+        let tarball_url = format!("https://src.fedoraproject.org/lookaside/pkgs/hfsplus-tools/diskdev_cmds-{}.tar.gz/", version_real);
+
+        let is_outdated = compare_versions(parsed.effective_version(), &version);
+
+        Ok(UpstreamInfo {
+            pkg_name: parsed.pkg_name.clone(),
+            current_version: parsed.pkg_version.clone(),
+            latest_version: Some(version.clone()),
+            latest_tag: Some(version_real),
+            latest_commit: None,
+            upstream_commit: None,
+            latest_hash_sha256: None,
+            is_outdated: Some(is_outdated),
+            upstream_url: Some(upstream_url),
+            upstream_tarball_url: Some(tarball_url),
+            check_error: None,
+            source_backend: "fedora".to_string(),
+            hash_mismatch: None,
+            write_pkg_version: Some(version),
+            write_pkg_source_version: None,
             write_pkg_source_date: None,
             format_mismatch: false,
             is_newer: false,
@@ -478,17 +662,31 @@ impl UpstreamChecker {
     }
 
     // Helper function to download tarball and calculate SHA-256 hash
-    async fn calc_tarball_hash(&self, url: &str) -> Result<String> {
-        let resp = self.plain_client
+    // Uses streaming to handle large files (e.g., llvm which is hundreds of MB)
+    async fn calc_tarball_hash(&self, url: &str, pkg_name: &str) -> Result<String> {
+        // For large packages like llvm, use longer timeout (5 minutes)
+        let timeout_secs = if pkg_name == "llvm" { 300 } else { 120 };
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(timeout_secs))
+            .build()
+            .context("build hash download client")?;
+
+        let mut resp = client
             .get(url)
             .send().await.context("download tarball for hash")?
-            .error_for_status().context("tarball download HTTP error")?
-            .bytes().await.context("read tarball bytes")?;
+            .error_for_status().context("tarball download HTTP error")?;
 
         let mut hasher = Sha256::new();
-        hasher.update(&resp);
-        let hash = format!("{:x}", hasher.finalize());
+        let mut total_bytes = 0u64;
 
+        // Stream chunks to avoid loading entire file into memory
+        while let Some(chunk) = resp.chunk().await.context("read tarball chunk")? {
+            hasher.update(&chunk);
+            total_bytes += chunk.len() as u64;
+        }
+
+        let hash = format!("{:x}", hasher.finalize());
         Ok(hash)
     }
 
@@ -615,6 +813,21 @@ impl UpstreamChecker {
         // For iksemel, use GitHub instead of Google Code Archive (which is outdated)
         if parsed.pkg_name == "iksemel" {
             return self.check_iksemel(parsed).await;
+        }
+
+        // For monit, fetch from official website
+        if parsed.pkg_name == "monit" {
+            return self.check_monit(parsed).await;
+        }
+
+        // For gstreamer packages, use gstreamer.freedesktop.org
+        if parsed.pkg_name.starts_with("gst1-") {
+            return self.check_gstreamer(parsed).await;
+        }
+
+        // For hfsprogs, use Fedora src repo
+        if parsed.pkg_name == "hfsprogs" {
+            return self.check_hfsprogs(parsed).await;
         }
 
         let result = match &parsed.source_type {
@@ -1470,6 +1683,14 @@ impl UpstreamChecker {
         let version = resp.info.version;
         let is_outdated = compare_versions(parsed.effective_version(), &version);
 
+        // Find tarball URL from PyPI API response
+        // Look for sdist (source distribution) package type
+        let tarball_url = resp.urls
+            .iter()
+            .find(|u| u.packagetype == "sdist" || u.filename.ends_with(".tar.gz"))
+            .map(|u| u.url.clone())
+            .ok_or_else(|| anyhow::anyhow!("no sdist tarball found in PyPI response for {}", pkg_name))?;
+
         Ok(UpstreamInfo {
             pkg_name: parsed.pkg_name.clone(),
             current_version: parsed.effective_version().to_string(),
@@ -1480,7 +1701,7 @@ impl UpstreamChecker {
             latest_hash_sha256: None,
             is_outdated: Some(is_outdated),
             upstream_url: Some(upstream_url),
-            upstream_tarball_url: None,
+            upstream_tarball_url: Some(tarball_url),
             check_error: None,
             source_backend: "pypi".to_string(),
                 hash_mismatch: None,
