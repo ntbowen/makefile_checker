@@ -5,9 +5,26 @@ use comfy_table::{presets::UTF8_FULL, Attribute, Cell, CellAlignment, Color, Tab
 use std::path::Path;
 
 use crate::config::OutputFormat;
-use crate::i18n::{Lang, HDR_UPSTREAM_COMMIT, HDR_UPSTREAM_HASH, STATUS_NEWER, SUMMARY_NEWER_CNT, *};
+use crate::i18n::{Lang, BACKEND_DIRECTORY_LISTING, HDR_UPSTREAM_COMMIT, HDR_UPSTREAM_HASH, NOTE_LOCAL_PACKAGE, STATUS_NEWER, SUMMARY_NEWER_CNT, *};
 use crate::makefile_parser::ParsedMakefile;
 use crate::upstream::UpstreamInfo;
+
+// Translate source backend identifier to localized string
+fn translate_backend(backend: &str, lang: Lang) -> String {
+    match backend {
+        "directory-listing" => BACKEND_DIRECTORY_LISTING.get(lang).to_string(),
+        _ => backend.to_string(),
+    }
+}
+
+// Translate check error message to localized string
+fn translate_error(error: &str, lang: Lang) -> String {
+    if error == "local package (no upstream source)" {
+        NOTE_LOCAL_PACKAGE.get(lang).to_string()
+    } else {
+        error.to_string()
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct CheckResult {
@@ -91,7 +108,7 @@ pub fn print_results_table(results: &[CheckResult], lang: Lang) {
             (None, Some(c)) => c[..c.len().min(12)].to_string(),
             (None, None) => "-".to_string(),
         };
-        let note = info.check_error.as_deref().unwrap_or("").to_string();
+        let note = info.check_error.as_deref().map(|e| translate_error(e, lang)).unwrap_or_default();
 
         let hash_cell = match info.hash_mismatch {
             Some(true) => {
@@ -110,7 +127,7 @@ pub fn print_results_table(results: &[CheckResult], lang: Lang) {
             Cell::new(&latest_str).set_alignment(CellAlignment::Center),
             status_cell,
             Cell::new(&tag_commit),
-            Cell::new(&info.source_backend).fg(Color::DarkGrey),
+            Cell::new(&translate_backend(&info.source_backend, lang)).fg(Color::DarkGrey),
             hash_cell,
             Cell::new(&note).fg(Color::DarkGrey),
         ]);

@@ -323,3 +323,9 @@ pub const UPDATE_NOTHING: T = T("nothing to update (no new version/hash availabl
 // Spreadsheet new columns
 pub const HDR_UPSTREAM_COMMIT: T = T("Upstream Commit", "上游 Commit");
 pub const HDR_UPSTREAM_HASH: T = T("Upstream SHA-256", "上游 SHA-256");
+
+// Local package without upstream source
+pub const NOTE_LOCAL_PACKAGE: T = T("local package (no upstream source)", "本地包（无上游源）");
+
+// Source backends
+pub const BACKEND_DIRECTORY_LISTING: T = T("directory-listing", "目录列表");
