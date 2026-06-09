@@ -207,7 +207,6 @@ impl UpstreamChecker {
                 write_pkg_source_version: None,
                 write_pkg_source_date: None,
             write_pkg_git_short_commit: None,
-                write_pkg_git_short_commit: None,
                 format_mismatch: false,
                 is_newer: false,
             },
@@ -1779,6 +1778,7 @@ impl UpstreamChecker {
                 write_pkg_version: None,
                 write_pkg_source_version: Some(latest.sha.clone()),
                 write_pkg_source_date: Some(commit_date.clone()),
+                write_pkg_git_short_commit: None,
                 format_mismatch: false,
                 is_newer: false,
             });
