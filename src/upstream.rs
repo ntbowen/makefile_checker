@@ -850,6 +850,13 @@ impl UpstreamChecker {
             return Ok(self.unknown_info(parsed, "skipped"));
         }
 
+        // Skip pure local OpenWrt packages (no PKG_SOURCE_URL defined)
+        // These packages have no upstream source, searching Repology/Anitya will return
+        // unrelated projects with similar names
+        if parsed.source_urls.is_empty() {
+            return Ok(self.unknown_info(parsed, "local package (no upstream source)"));
+        }
+
         // PkgRule url_regex override: bypasses source detection
         if let (Some(url), Some(pattern)) = (&rule.url_regex_url, &rule.url_regex_pattern) {
             return self.check_url_regex(parsed, url, pattern).await;
