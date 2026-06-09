@@ -45,6 +45,8 @@ pub struct UpstreamInfo {
     pub write_pkg_source_version: Option<String>,
     /// Value to write into PKG_SOURCE_DATE (YYYY-MM-DD)
     pub write_pkg_source_date: Option<String>,
+    /// Value to write into PKG_GIT_SHORT_COMMIT (short commit hash for git-based packages)
+    pub write_pkg_git_short_commit: Option<String>,
 
     /// Version format mismatch: current and latest use incompatible versioning
     /// schemes (e.g. semver vs calendar date, or commit hash vs semver).
@@ -204,6 +206,8 @@ impl UpstreamChecker {
                 write_pkg_version: None,
                 write_pkg_source_version: None,
                 write_pkg_source_date: None,
+            write_pkg_git_short_commit: None,
+                write_pkg_git_short_commit: None,
                 format_mismatch: false,
                 is_newer: false,
             },
@@ -311,6 +315,7 @@ impl UpstreamChecker {
             write_pkg_version: Some(display_version),
             write_pkg_source_version: None,
             write_pkg_source_date: None,
+            write_pkg_git_short_commit: None,
             format_mismatch: false,
             is_newer: false,
         })
@@ -373,6 +378,7 @@ impl UpstreamChecker {
             write_pkg_version: Some(version),
             write_pkg_source_version: None,
             write_pkg_source_date: None,
+            write_pkg_git_short_commit: None,
             format_mismatch: false,
             is_newer: false,
         })
@@ -426,6 +432,7 @@ impl UpstreamChecker {
             write_pkg_version: Some(short_sha.to_string()),
             write_pkg_source_version: Some(commit_sha.clone()),
             write_pkg_source_date: None,
+            write_pkg_git_short_commit: None,
             format_mismatch: false,
             is_newer: false,
         })
@@ -481,6 +488,7 @@ impl UpstreamChecker {
             write_pkg_version: Some(version),
             write_pkg_source_version: None,
             write_pkg_source_date: None,
+            write_pkg_git_short_commit: None,
             format_mismatch: false,
             is_newer: false,
         })
@@ -544,6 +552,7 @@ impl UpstreamChecker {
             write_pkg_version: Some(version),
             write_pkg_source_version: None,
             write_pkg_source_date: None,
+            write_pkg_git_short_commit: None,
             format_mismatch: false,
             is_newer: false,
         })
@@ -602,6 +611,7 @@ impl UpstreamChecker {
             write_pkg_version: Some(version),
             write_pkg_source_version: None,
             write_pkg_source_date: None,
+            write_pkg_git_short_commit: None,
             format_mismatch: false,
             is_newer: false,
         })
@@ -662,6 +672,7 @@ impl UpstreamChecker {
             write_pkg_version: Some(version.clone()),
             write_pkg_source_version: None,
             write_pkg_source_date: None,
+            write_pkg_git_short_commit: None,
             format_mismatch: false,
             is_newer: false,
         })
@@ -707,6 +718,7 @@ impl UpstreamChecker {
             write_pkg_version: Some(version),
             write_pkg_source_version: None,
             write_pkg_source_date: None,
+            write_pkg_git_short_commit: None,
             format_mismatch: false,
             is_newer: false,
         })
@@ -764,6 +776,7 @@ impl UpstreamChecker {
             write_pkg_version: Some(version),
             write_pkg_source_version: None,
             write_pkg_source_date: None,
+            write_pkg_git_short_commit: None,
             format_mismatch: false,
             is_newer: false,
         })
@@ -818,6 +831,7 @@ impl UpstreamChecker {
             write_pkg_version: Some(version),
             write_pkg_source_version: None,
             write_pkg_source_date: None,
+            write_pkg_git_short_commit: None,
             format_mismatch: false,
             is_newer: false,
         })
@@ -874,6 +888,7 @@ impl UpstreamChecker {
             write_pkg_version: Some(version.clone()),
             write_pkg_source_version: None,
             write_pkg_source_date: None,
+            write_pkg_git_short_commit: None,
             format_mismatch: false,
             is_newer: false,
         })
@@ -943,6 +958,7 @@ impl UpstreamChecker {
             write_pkg_version: Some(version.clone()),
             write_pkg_source_version: None,
             write_pkg_source_date: None,
+            write_pkg_git_short_commit: None,
             format_mismatch: false,
             is_newer: false,
         })
@@ -1023,6 +1039,7 @@ impl UpstreamChecker {
             write_pkg_version: Some(version),
             write_pkg_source_version: None,
             write_pkg_source_date: None,
+            write_pkg_git_short_commit: None,
             format_mismatch: false,
             is_newer: false,
         })
@@ -1290,6 +1307,7 @@ impl UpstreamChecker {
                             info.write_pkg_version = None;
                             info.write_pkg_source_version = None;
                             info.write_pkg_source_date = None;
+                            info.write_pkg_git_short_commit = None;
                         }
                     }
                 }
@@ -1457,6 +1475,7 @@ impl UpstreamChecker {
                 write_pkg_version: effective_pkg_ver,
                 write_pkg_source_version: effective_src_ver,
                 write_pkg_source_date: None,
+            write_pkg_git_short_commit: None,
                 format_mismatch: false,
                 is_newer: false,
             });
@@ -1583,6 +1602,7 @@ impl UpstreamChecker {
                 write_pkg_version: effective_pkg_ver,
                 write_pkg_source_version: effective_src_ver,
                 write_pkg_source_date: None,
+            write_pkg_git_short_commit: None,
                 format_mismatch: false,
                 is_newer: false,
             });
@@ -1689,6 +1709,7 @@ impl UpstreamChecker {
                         write_pkg_version: Some(write_version),
                         write_pkg_source_version: full_sha,
                         write_pkg_source_date: None,
+            write_pkg_git_short_commit: None,
                         format_mismatch: false,
                 is_newer: false,
                     });
@@ -1815,6 +1836,7 @@ impl UpstreamChecker {
                 write_pkg_version: Some(version),
                 write_pkg_source_version: None,
                 write_pkg_source_date: None,
+            write_pkg_git_short_commit: None,
                 format_mismatch: false,
                 is_newer: false,
             });
@@ -1896,6 +1918,7 @@ impl UpstreamChecker {
                 write_pkg_version: None,
                 write_pkg_source_version: None,
                 write_pkg_source_date: None,
+            write_pkg_git_short_commit: None,
                 format_mismatch: false,
                 is_newer: false,
             });
@@ -1970,6 +1993,7 @@ impl UpstreamChecker {
                 write_pkg_version: Some(v),
                 write_pkg_source_version: None,
                 write_pkg_source_date: None,
+            write_pkg_git_short_commit: None,
                 format_mismatch: false,
                 is_newer: false,
             });
@@ -2024,6 +2048,7 @@ impl UpstreamChecker {
                 write_pkg_version: Some(version),
                 write_pkg_source_version: None,
                 write_pkg_source_date: None,
+            write_pkg_git_short_commit: None,
                 format_mismatch: false,
                 is_newer: false,
         })
@@ -2155,6 +2180,7 @@ impl UpstreamChecker {
                 write_pkg_version: Some(version),
                 write_pkg_source_version: None,
                 write_pkg_source_date: None,
+            write_pkg_git_short_commit: None,
                 format_mismatch: false,
                 is_newer: false,
             });
@@ -2215,6 +2241,7 @@ impl UpstreamChecker {
                 write_pkg_version: Some(version),
                 write_pkg_source_version: None,
                 write_pkg_source_date: None,
+            write_pkg_git_short_commit: None,
                 format_mismatch: false,
                 is_newer: false,
             });
@@ -2271,6 +2298,7 @@ impl UpstreamChecker {
                 write_pkg_version: None,
                 write_pkg_source_version: None,
                 write_pkg_source_date: None,
+            write_pkg_git_short_commit: None,
                 format_mismatch: false,
                 is_newer: false,
             });
@@ -2322,6 +2350,7 @@ impl UpstreamChecker {
                 write_pkg_version: Some(version),
                 write_pkg_source_version: None,
                 write_pkg_source_date: None,
+            write_pkg_git_short_commit: None,
                 format_mismatch: false,
                 is_newer: false,
         })
@@ -2405,6 +2434,7 @@ impl UpstreamChecker {
                 write_pkg_version: Some(version),
                 write_pkg_source_version: None,
                 write_pkg_source_date: None,
+            write_pkg_git_short_commit: None,
                 format_mismatch: false,
                 is_newer: false,
         })
@@ -2451,6 +2481,7 @@ impl UpstreamChecker {
                 write_pkg_version: Some(version),
                 write_pkg_source_version: None,
                 write_pkg_source_date: None,
+            write_pkg_git_short_commit: None,
                 format_mismatch: false,
                 is_newer: false,
         })
@@ -2501,6 +2532,7 @@ impl UpstreamChecker {
                 write_pkg_version: Some(version),
                 write_pkg_source_version: None,
                 write_pkg_source_date: None,
+            write_pkg_git_short_commit: None,
                 format_mismatch: false,
                 is_newer: false,
             });
@@ -2582,6 +2614,7 @@ impl UpstreamChecker {
                 write_pkg_version: Some(version),
                 write_pkg_source_version: None,
                 write_pkg_source_date: None,
+            write_pkg_git_short_commit: None,
                 format_mismatch: false,
                 is_newer: false,
         })
@@ -2631,6 +2664,7 @@ impl UpstreamChecker {
             write_pkg_version: Some(version),
             write_pkg_source_version: None,
             write_pkg_source_date: None,
+            write_pkg_git_short_commit: None,
                 format_mismatch: false,
                 is_newer: false,
         })
@@ -2765,6 +2799,7 @@ impl UpstreamChecker {
                 write_pkg_version: Some(v),
                 write_pkg_source_version: None,
                 write_pkg_source_date: None,
+            write_pkg_git_short_commit: None,
                 format_mismatch: false,
                 is_newer: false,
             });
@@ -2793,6 +2828,7 @@ impl UpstreamChecker {
             write_pkg_version: None,
             write_pkg_source_version: None,
             write_pkg_source_date: None,
+            write_pkg_git_short_commit: None,
                 format_mismatch: false,
                 is_newer: false,
         }
@@ -2854,6 +2890,7 @@ impl UpstreamChecker {
                 write_pkg_version: Some(v),
                 write_pkg_source_version: None,
                 write_pkg_source_date: None,
+            write_pkg_git_short_commit: None,
                 format_mismatch: false,
                 is_newer: false,
             });
@@ -2905,6 +2942,7 @@ impl UpstreamChecker {
                 write_pkg_version: Some(version),
                 write_pkg_source_version: None,
                 write_pkg_source_date: None,
+            write_pkg_git_short_commit: None,
                 format_mismatch: false,
                 is_newer: false,
             });
@@ -2968,6 +3006,7 @@ impl UpstreamChecker {
                 write_pkg_version: Some(version),
                 write_pkg_source_version: None,
                 write_pkg_source_date: None,
+            write_pkg_git_short_commit: None,
                 format_mismatch: false,
                 is_newer: false,
                         });
@@ -3002,6 +3041,7 @@ impl UpstreamChecker {
                 write_pkg_version: Some(v),
                 write_pkg_source_version: None,
                 write_pkg_source_date: None,
+            write_pkg_git_short_commit: None,
                 format_mismatch: false,
                 is_newer: false,
             });
@@ -3061,6 +3101,7 @@ impl UpstreamChecker {
                 write_pkg_version: Some(version),
                 write_pkg_source_version: None,
                 write_pkg_source_date: None,
+            write_pkg_git_short_commit: None,
                 format_mismatch: false,
                 is_newer: false,
             });
@@ -3108,6 +3149,7 @@ impl UpstreamChecker {
                 write_pkg_version: Some(version),
                 write_pkg_source_version: None,
                 write_pkg_source_date: None,
+            write_pkg_git_short_commit: None,
                 format_mismatch: false,
                 is_newer: false,
         })
@@ -3171,6 +3213,7 @@ impl UpstreamChecker {
                 write_pkg_version: Some(version),
                 write_pkg_source_version: None,
                 write_pkg_source_date: None,
+            write_pkg_git_short_commit: None,
                 format_mismatch: false,
                 is_newer: false,
             });
@@ -4044,6 +4087,7 @@ mod tests {
             write_pkg_version: Some(latest.to_string()),
             write_pkg_source_version: None,
             write_pkg_source_date: None,
+            write_pkg_git_short_commit: None,
                 format_mismatch: false,
                 is_newer: false,
         }

@@ -12,6 +12,8 @@ pub struct MakefileUpdate {
     pub pkg_source_date: Option<String>,
     /// New PKG_HASH value
     pub pkg_hash: Option<String>,
+    /// New PKG_GIT_SHORT_COMMIT value (short commit hash for git-based packages)
+    pub pkg_git_short_commit: Option<String>,
 }
 
 /// Back up `path` to `path.bak`, then apply the given updates.
@@ -44,7 +46,8 @@ fn apply_updates(content: &str, update: &MakefileUpdate, changed: &mut Vec<Strin
         let new_line = try_replace_var(line, "PKG_VERSION", update.pkg_version.as_deref(), changed)
             .or_else(|| try_replace_var(line, "PKG_SOURCE_VERSION", update.pkg_source_version.as_deref(), changed))
             .or_else(|| try_replace_var(line, "PKG_SOURCE_DATE", update.pkg_source_date.as_deref(), changed))
-            .or_else(|| try_replace_var(line, "PKG_HASH", update.pkg_hash.as_deref(), changed));
+            .or_else(|| try_replace_var(line, "PKG_HASH", update.pkg_hash.as_deref(), changed))
+            .or_else(|| try_replace_var(line, "PKG_GIT_SHORT_COMMIT", update.pkg_git_short_commit.as_deref(), changed));
 
         match new_line {
             Some(l) => result.push_str(&l),
