@@ -607,6 +607,66 @@ impl UpstreamChecker {
         })
     }
 
+    // Check jupp versions from mirbsd.org
+    // jupp uses special tarball naming: joe-X.YjuppZZ.tgz
+    async fn check_jupp(&self, parsed: &ParsedMakefile) -> Result<UpstreamInfo> {
+        let base_url = "http://www.mirbsd.org/MirOS/dist/jupp/";
+
+        let resp = self.plain_client
+            .get(base_url)
+            .send().await.context("fetch jupp directory listing")?
+            .error_for_status().context("jupp HTTP error")?
+            .text().await.context("read jupp HTML")?;
+
+        // Pattern: joe-X.YjuppZZ.tgz
+        // Version format: X.Y.ZZ where ZZ is the jupp patch level
+        let re = regex::Regex::new(r"joe-([0-9]+\.[0-9]+)jupp([0-9]+)\.tgz").unwrap();
+
+        let mut versions: Vec<(String, String, String)> = re.captures_iter(&resp)
+            .filter_map(|cap| {
+                let major = cap.get(1)?;
+                let minor = cap.get(2)?;
+                // Convert to full version: 3.1 + jupp40 -> 3.1.40
+                let version = format!("{}.{}.{}", major.as_str().split('.').next()?, major.as_str().split('.').nth(1)?, minor.as_str());
+                Some((version, major.as_str().to_string(), minor.as_str().to_string()))
+            })
+            .collect();
+
+        if versions.is_empty() {
+            return Err(anyhow::anyhow!("no jupp versions found"));
+        }
+
+        // Sort by version, newest first
+        versions.sort_by(|a, b| version_cmp(&b.0, &a.0));
+        versions.dedup_by(|a, b| a.0 == b.0);
+
+        let (version, major_minor, patch) = &versions[0];
+        let tarball = format!("joe-{}jupp{}.tgz", major_minor, patch);
+        let tarball_url = format!("{}{}", base_url, tarball);
+        let is_outdated = compare_versions(parsed.effective_version(), version);
+
+        Ok(UpstreamInfo {
+            pkg_name: parsed.pkg_name.clone(),
+            current_version: parsed.pkg_version.clone(),
+            latest_version: Some(version.clone()),
+            latest_tag: Some(tarball.clone()),
+            latest_commit: None,
+            upstream_commit: None,
+            latest_hash_sha256: None,
+            is_outdated: Some(is_outdated),
+            upstream_url: Some(base_url.to_string()),
+            upstream_tarball_url: Some(tarball_url),
+            check_error: None,
+            source_backend: "mirbsd".to_string(),
+            hash_mismatch: None,
+            write_pkg_version: Some(version.clone()),
+            write_pkg_source_version: None,
+            write_pkg_source_date: None,
+            format_mismatch: false,
+            is_newer: false,
+        })
+    }
+
     // Check mc (Midnight Commander) versions from GitHub releases
     // mc Makefile uses osuosl.org mirror but upstream is on GitHub
     async fn check_mc(&self, parsed: &ParsedMakefile) -> Result<UpstreamInfo> {
@@ -937,6 +997,11 @@ impl UpstreamChecker {
         // For hfsprogs, use Fedora src repo
         if parsed.pkg_name == "hfsprogs" {
             return self.check_hfsprogs(parsed).await;
+        }
+
+        // For jupp, handle special tarball naming: joe-X.YjuppZZ.tgz
+        if parsed.pkg_name == "jupp" {
+            return self.check_jupp(parsed).await;
         }
 
         // For mc (Midnight Commander), use GitHub instead of osuosl mirror
