@@ -173,7 +173,12 @@ source-type special cases:
   `GO_VERSION_RC` (with `PKG_FILE_VERSION` re-encoding `rcN` shapes for the
   filename) — a literal version write would destroy the structure, so the
   backend never offers one; proper writes require modelling the decomposed
-  variables (not yet implemented).
+  variables.  Implemented since 0.1.122: the backend decomposes the target
+  version into (GO_VERSION_PATCH, GO_VERSION_RC) — "1.27.5" → ("5",""),
+  "1.27rc2" → ("","2"), bare "1.27" → ("","") — writes them through
+  write_go_version_patch/rc, and never touches GO_VERSION_MAJOR_MINOR because
+  candidates are line-constrained.  Cross-line versions decompose to None and
+  produce no write.
 - `tailscale` phantom false positive (fixed): the probe URL was built from
   the normalised source_urls (trailing '?' stripped) producing a bogus
   ".../v1.107.0-pre/tailscale-...tar.gz" directory path → 404 → false phantom

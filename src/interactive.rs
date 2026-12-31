@@ -1321,6 +1321,22 @@ async fn run_check(config: &Config, lang: Lang) -> Result<()> {
                             line.push_str("  ");
                             line.push_str(&hash_preview.dimmed().to_string());
                             println!("{}", line);
+                        } else if let Some(patch) = &info.write_go_version_patch {
+                            let rc_text = info.write_go_version_rc.as_deref()
+                                .filter(|r| !r.is_empty())
+                                .map(|r| format!("  RC→{}", r))
+                                .unwrap_or_default();
+                            let shown = if patch.is_empty() { "(empty)".to_string() } else { patch.clone() };
+                            let mut line = format!(
+                                "  {}  {} → {}{}",
+                                pad_end(pkg, update_pkg_width).yellow().bold(),
+                                pad_end("GO_VERSION_PATCH", update_label_width),
+                                pad_end(&shown, update_value_width).green().bold(),
+                                rc_text.dimmed(),
+                            );
+                            line.push_str("  ");
+                            line.push_str(&hash_preview.dimmed().to_string());
+                            println!("{}", line);
                         } else {
                             println!(
                                 "  {}  {}  {}",
@@ -1352,6 +1368,7 @@ async fn run_check(config: &Config, lang: Lang) -> Result<()> {
                                 && info.write_pkg_git_short_commit.is_none()
                                 && info.write_pkg_real_version.is_none()
                                 && info.introduce_real_version.is_none()
+                                && info.write_go_version_patch.is_none()
                                 && commit_map.get(pkg.as_str()).is_none()
                             {
                                 println!(
@@ -1386,6 +1403,8 @@ async fn run_check(config: &Config, lang: Lang) -> Result<()> {
                                 pkg_mirror_hash: mirror_hash,
                                 pkg_real_version: info.write_pkg_real_version.clone(),
                                 introduce_real_version: info.introduce_real_version.clone(),
+                                go_version_patch: info.write_go_version_patch.clone(),
+                                go_version_rc: info.write_go_version_rc.clone(),
                             };
 
                             match update_makefile(path, &upd) {
@@ -1473,6 +1492,8 @@ mod tests {
             phantom_version: false,
             write_pkg_source_version: write_src.map(str::to_string),
             write_pkg_src_version: None,
+            write_go_version_patch: None,
+            write_go_version_rc: None,
             write_pkg_source_date: None,
             write_pkg_git_short_commit: None,
             latest_md5: None,

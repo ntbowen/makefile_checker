@@ -29,6 +29,11 @@ pub struct MakefileUpdate {
     /// replacements; the rewritten PKG_VERSION line is a derived expression
     /// and therefore protected from any further literal overwrite.
     pub introduce_real_version: Option<(String, String)>,
+    /// golang-only: new GO_VERSION_PATCH / GO_VERSION_RC values (the
+    /// decomposed variables PKG_VERSION is computed from).  Empty string
+    /// empties the variable, e.g. rc→final clears GO_VERSION_RC.
+    pub go_version_patch: Option<String>,
+    pub go_version_rc: Option<String>,
 }
 
 /// Back up `path` to `path.bak`, then apply the given updates.
@@ -75,7 +80,10 @@ fn apply_updates(content: &str, update: &MakefileUpdate, changed: &mut Vec<Strin
             .or_else(|| try_replace_var(line, "PKG_HASH", update.pkg_hash.as_deref(), changed))
             .or_else(|| try_replace_var(line, "PKG_GIT_SHORT_COMMIT", update.pkg_git_short_commit.as_deref(), changed))
             .or_else(|| try_replace_var(line, "PKG_MD5SUM", update.pkg_md5sum.as_deref(), changed))
-            .or_else(|| try_replace_var(line, "PKG_MIRROR_HASH", update.pkg_mirror_hash.as_deref(), changed));
+
+            .or_else(|| try_replace_var(line, "PKG_MIRROR_HASH", update.pkg_mirror_hash.as_deref(), changed))
+            .or_else(|| try_replace_var(line, "GO_VERSION_PATCH", update.go_version_patch.as_deref(), changed))
+            .or_else(|| try_replace_var(line, "GO_VERSION_RC", update.go_version_rc.as_deref(), changed));
 
         match new_line {
             Some(l) => result.push_str(&l),
@@ -387,6 +395,38 @@ mod tests {
         assert_eq!(ch.len(), 2);
     }
 
+
+    #[test]
+    fn test_update_go_version_decomposed() {
+        let content = "GO_VERSION_MAJOR_MINOR:=1.27\nGO_VERSION_PATCH:=1\nGO_VERSION_RC:=\nPKG_HASH:=aaa\n";
+        let upd = MakefileUpdate {
+            go_version_patch: Some("5".into()),
+            go_version_rc: Some("".into()),
+            pkg_hash: Some("bbb".into()),
+            ..Default::default()
+        };
+        let mut changed = Vec::new();
+        let out = apply_updates(content, &upd, &mut changed);
+        assert!(out.contains("GO_VERSION_PATCH:=5\n"), "patch rewritten: {}", out);
+        assert!(out.contains("GO_VERSION_RC:=\n"), "rc stays empty: {}", out);
+        assert!(out.contains("GO_VERSION_MAJOR_MINOR:=1.27\n"), "line var untouched");
+        assert!(out.contains("PKG_HASH:=bbb\n"));
+        assert!(changed.contains(&"GO_VERSION_PATCH".to_string()));
+    }
+
+    #[test]
+    fn test_update_go_version_rc_bump() {
+        let content = "GO_VERSION_PATCH:=\nGO_VERSION_RC:=1\n";
+        let upd = MakefileUpdate {
+            go_version_patch: Some("".into()),
+            go_version_rc: Some("2".into()),
+            ..Default::default()
+        };
+        let mut changed = Vec::new();
+        let out = apply_updates(content, &upd, &mut changed);
+        assert!(out.contains("GO_VERSION_RC:=2\n"), "rc rewritten: {}", out);
+        assert!(changed.contains(&"GO_VERSION_RC".to_string()));
+    }
 }
 
 /// Introduce the PKG_REAL_VERSION/apk-safe split into a plain Makefile.

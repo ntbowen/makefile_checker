@@ -65,6 +65,11 @@ pub struct UpstreamInfo {
     /// Value to write into PKG_SRC_VERSION (derived upstream-facing version,
     /// e.g. sqlite numeric encoding or hyphenated date)
     pub write_pkg_src_version: Option<String>,
+    /// golang-only: value to write into GO_VERSION_PATCH / GO_VERSION_RC
+    /// (the decomposed version variables PKG_VERSION is computed from).
+    /// Empty string means the variable must be emptied, e.g. rc→final.
+    pub write_go_version_patch: Option<String>,
+    pub write_go_version_rc: Option<String>,
     /// Value to write into PKG_SOURCE_DATE (YYYY-MM-DD)
     pub write_pkg_source_date: Option<String>,
     /// Value to write into PKG_GIT_SHORT_COMMIT (short commit hash for git-based packages)
@@ -849,6 +854,8 @@ impl UpstreamChecker {
                 phantom_version: false,
                 write_pkg_source_version: None,
                 write_pkg_src_version: None,
+                write_go_version_patch: None,
+                write_go_version_rc: None,
                 write_pkg_source_date: None,
             write_pkg_git_short_commit: None,
                 latest_md5: None,
@@ -973,6 +980,8 @@ impl UpstreamChecker {
             phantom_version: false,
             write_pkg_source_version: None,
             write_pkg_src_version: None,
+            write_go_version_patch: None,
+            write_go_version_rc: None,
             write_pkg_source_date: None,
             write_pkg_git_short_commit: None,
             write_pkg_md5sum: None,
@@ -1042,6 +1051,8 @@ impl UpstreamChecker {
             phantom_version: false,
             write_pkg_source_version: None,
             write_pkg_src_version: None,
+            write_go_version_patch: None,
+            write_go_version_rc: None,
             write_pkg_source_date: None,
             write_pkg_git_short_commit: None,
             write_pkg_md5sum: None,
@@ -1102,6 +1113,8 @@ impl UpstreamChecker {
             phantom_version: false,
             write_pkg_source_version: Some(commit_sha.clone()),
             write_pkg_src_version: None,
+            write_go_version_patch: None,
+            write_go_version_rc: None,
             write_pkg_source_date: None,
             write_pkg_git_short_commit: None,
             write_pkg_md5sum: None,
@@ -1164,6 +1177,8 @@ impl UpstreamChecker {
             phantom_version: false,
             write_pkg_source_version: None,
             write_pkg_src_version: None,
+            write_go_version_patch: None,
+            write_go_version_rc: None,
             write_pkg_source_date: None,
             write_pkg_git_short_commit: None,
             write_pkg_md5sum: None,
@@ -1234,6 +1249,8 @@ impl UpstreamChecker {
             phantom_version: false,
             write_pkg_source_version: None,
             write_pkg_src_version: None,
+            write_go_version_patch: None,
+            write_go_version_rc: None,
             write_pkg_source_date: None,
             write_pkg_git_short_commit: None,
             write_pkg_md5sum: None,
@@ -1299,6 +1316,8 @@ impl UpstreamChecker {
             phantom_version: false,
             write_pkg_source_version: None,
             write_pkg_src_version: None,
+            write_go_version_patch: None,
+            write_go_version_rc: None,
             write_pkg_source_date: None,
             write_pkg_git_short_commit: None,
             write_pkg_md5sum: None,
@@ -1366,6 +1385,8 @@ impl UpstreamChecker {
             phantom_version: false,
             write_pkg_source_version: None,
             write_pkg_src_version: None,
+            write_go_version_patch: None,
+            write_go_version_rc: None,
             write_pkg_source_date: None,
             write_pkg_git_short_commit: None,
             write_pkg_md5sum: None,
@@ -1418,6 +1439,8 @@ impl UpstreamChecker {
             phantom_version: false,
             write_pkg_source_version: None,
             write_pkg_src_version: None,
+            write_go_version_patch: None,
+            write_go_version_rc: None,
             write_pkg_source_date: None,
             write_pkg_git_short_commit: None,
             write_pkg_md5sum: None,
@@ -1464,6 +1487,8 @@ impl UpstreamChecker {
                 phantom_version: false,
                 write_pkg_source_version: None,
                 write_pkg_src_version: None,
+                write_go_version_patch: None,
+                write_go_version_rc: None,
                 write_pkg_source_date: None,
                 write_pkg_git_short_commit: None,
                 write_pkg_md5sum: None,
@@ -1523,6 +1548,8 @@ impl UpstreamChecker {
             phantom_version: false,
             write_pkg_source_version: None,
             write_pkg_src_version: None,
+            write_go_version_patch: None,
+            write_go_version_rc: None,
             write_pkg_source_date: None,
             write_pkg_git_short_commit: None,
             write_pkg_md5sum: None,
@@ -1584,6 +1611,8 @@ impl UpstreamChecker {
             phantom_version: false,
             write_pkg_source_version: None,
             write_pkg_src_version: None,
+            write_go_version_patch: None,
+            write_go_version_rc: None,
             write_pkg_source_date: None,
             write_pkg_git_short_commit: None,
             write_pkg_md5sum: None,
@@ -1647,6 +1676,8 @@ impl UpstreamChecker {
             phantom_version: false,
             write_pkg_source_version: None,
             write_pkg_src_version: None,
+            write_go_version_patch: None,
+            write_go_version_rc: None,
             write_pkg_source_date: None,
             write_pkg_git_short_commit: None,
             write_pkg_md5sum: None,
@@ -1723,6 +1754,8 @@ impl UpstreamChecker {
             phantom_version: false,
             write_pkg_source_version: None,
             write_pkg_src_version: None,
+            write_go_version_patch: None,
+            write_go_version_rc: None,
             write_pkg_source_date: None,
             write_pkg_git_short_commit: None,
             write_pkg_md5sum: None,
@@ -1834,6 +1867,8 @@ impl UpstreamChecker {
             phantom_version: false,
             write_pkg_source_version: None,
             write_pkg_src_version: None,
+            write_go_version_patch: None,
+            write_go_version_rc: None,
             write_pkg_source_date: None,
             write_pkg_git_short_commit: None,
             write_pkg_md5sum: None,
@@ -2566,6 +2601,8 @@ impl UpstreamChecker {
                 phantom_version: false,
                 write_pkg_source_version: effective_src_ver,
                 write_pkg_src_version: None,
+                write_go_version_patch: None,
+                write_go_version_rc: None,
                 write_pkg_source_date: None,
             write_pkg_git_short_commit: None,
                 latest_md5: None,
@@ -2713,6 +2750,8 @@ impl UpstreamChecker {
                 phantom_version: false,
                 write_pkg_source_version: effective_src_ver,
                 write_pkg_src_version: None,
+                write_go_version_patch: None,
+                write_go_version_rc: None,
                 write_pkg_source_date: None,
             write_pkg_git_short_commit: None,
                 latest_md5: None,
@@ -2826,6 +2865,8 @@ impl UpstreamChecker {
                         phantom_version: false,
                         write_pkg_source_version: full_sha,
                         write_pkg_src_version: None,
+                        write_go_version_patch: None,
+                        write_go_version_rc: None,
                         write_pkg_source_date: None,
             write_pkg_git_short_commit: None,
                         latest_md5: None,
@@ -2902,6 +2943,8 @@ impl UpstreamChecker {
                 phantom_version: false,
                 write_pkg_source_version: Some(latest.sha.clone()),
                 write_pkg_src_version: None,
+                write_go_version_patch: None,
+                write_go_version_rc: None,
                 write_pkg_source_date: Some(commit_date.clone()),
                 write_pkg_git_short_commit: None,
                 latest_md5: None,
@@ -2966,6 +3009,8 @@ impl UpstreamChecker {
                 phantom_version: false,
                 write_pkg_source_version: None,
                 write_pkg_src_version: None,
+                write_go_version_patch: None,
+                write_go_version_rc: None,
                 write_pkg_source_date: None,
             write_pkg_git_short_commit: None,
                 latest_md5: None,
@@ -3080,6 +3125,8 @@ impl UpstreamChecker {
                 phantom_version: false,
                 write_pkg_source_version: effective_src_ver,
                 write_pkg_src_version: None,
+                write_go_version_patch: None,
+                write_go_version_rc: None,
                 write_pkg_source_date: None,
             write_pkg_git_short_commit: None,
                 latest_md5: None,
@@ -3161,6 +3208,8 @@ impl UpstreamChecker {
                 phantom_version: false,
                 write_pkg_source_version: None,
                 write_pkg_src_version: None,
+                write_go_version_patch: None,
+                write_go_version_rc: None,
                 write_pkg_source_date: None,
             write_pkg_git_short_commit: None,
                 latest_md5: None,
@@ -3222,6 +3271,8 @@ impl UpstreamChecker {
                 phantom_version: false,
                 write_pkg_source_version: None,
                 write_pkg_src_version: None,
+                write_go_version_patch: None,
+                write_go_version_rc: None,
                 write_pkg_source_date: None,
             write_pkg_git_short_commit: None,
                 latest_md5: None,
@@ -3360,6 +3411,8 @@ impl UpstreamChecker {
                 phantom_version: false,
                 write_pkg_source_version: None,
                 write_pkg_src_version: None,
+                write_go_version_patch: None,
+                write_go_version_rc: None,
                 write_pkg_source_date: None,
             write_pkg_git_short_commit: None,
                 latest_md5: None,
@@ -3427,6 +3480,8 @@ impl UpstreamChecker {
                 phantom_version: false,
                 write_pkg_source_version: None,
                 write_pkg_src_version: None,
+                write_go_version_patch: None,
+                write_go_version_rc: None,
                 write_pkg_source_date: None,
             write_pkg_git_short_commit: None,
                 latest_md5: None,
@@ -3516,6 +3571,8 @@ impl UpstreamChecker {
                 phantom_version: false,
                 write_pkg_source_version: effective_src_ver,
                 write_pkg_src_version: None,
+                write_go_version_patch: None,
+                write_go_version_rc: None,
                 write_pkg_source_date: None,
             write_pkg_git_short_commit: None,
                 latest_md5: None,
@@ -3574,6 +3631,8 @@ impl UpstreamChecker {
                 phantom_version: false,
                 write_pkg_source_version: None,
                 write_pkg_src_version: None,
+                write_go_version_patch: None,
+                write_go_version_rc: None,
                 write_pkg_source_date: None,
             write_pkg_git_short_commit: None,
                 latest_md5: None,
@@ -3664,6 +3723,8 @@ impl UpstreamChecker {
                 phantom_version: false,
                 write_pkg_source_version: None,
                 write_pkg_src_version: None,
+                write_go_version_patch: None,
+                write_go_version_rc: None,
                 write_pkg_source_date: None,
             write_pkg_git_short_commit: None,
                 latest_md5: None,
@@ -3717,6 +3778,8 @@ impl UpstreamChecker {
                 phantom_version: false,
                 write_pkg_source_version: None,
                 write_pkg_src_version: None,
+                write_go_version_patch: None,
+                write_go_version_rc: None,
                 write_pkg_source_date: None,
             write_pkg_git_short_commit: None,
                 latest_md5: None,
@@ -3774,6 +3837,8 @@ impl UpstreamChecker {
                 phantom_version: false,
                 write_pkg_source_version: None,
                 write_pkg_src_version: None,
+                write_go_version_patch: None,
+                write_go_version_rc: None,
                 write_pkg_source_date: None,
             write_pkg_git_short_commit: None,
                 latest_md5: None,
@@ -3862,6 +3927,8 @@ impl UpstreamChecker {
                 phantom_version: false,
                 write_pkg_source_version: None,
                 write_pkg_src_version: None,
+                write_go_version_patch: None,
+                write_go_version_rc: None,
                 write_pkg_source_date: None,
             write_pkg_git_short_commit: None,
                 latest_md5: None,
@@ -3919,6 +3986,8 @@ impl UpstreamChecker {
             phantom_version: false,
             write_pkg_source_version: None,
             write_pkg_src_version: None,
+            write_go_version_patch: None,
+            write_go_version_rc: None,
             write_pkg_source_date: None,
             write_pkg_git_short_commit: None,
             write_pkg_md5sum: None,
@@ -4059,6 +4128,8 @@ impl UpstreamChecker {
                 phantom_version: false,
                 write_pkg_source_version: None,
                 write_pkg_src_version: None,
+                write_go_version_patch: None,
+                write_go_version_rc: None,
                 write_pkg_source_date: None,
             write_pkg_git_short_commit: None,
                 latest_md5: None,
@@ -4095,12 +4166,48 @@ impl UpstreamChecker {
             phantom_version: false,
             write_pkg_source_version: None,
             write_pkg_src_version: None,
+            write_go_version_patch: None,
+            write_go_version_rc: None,
             write_pkg_source_date: None,
             write_pkg_git_short_commit: None,
             write_pkg_md5sum: None,
             format_mismatch: false,
             is_newer: false,
         }
+    }
+
+    /// Extract the numeric major.minor line of a go version string:
+    /// "1.27.5" -> "1.27", "1.27" -> "1.27", "1.28rc1" -> "1.28".
+    fn go_line_of(ver: &str) -> String {
+        let mut it = ver.split('.');
+        let major = it.next().unwrap_or("");
+        let minor_raw = it.next().unwrap_or("");
+        let minor: String = minor_raw.chars().take_while(|c| c.is_ascii_digit()).collect();
+        format!("{}.{}", major, minor)
+    }
+
+    /// Decompose a go version into the (GO_VERSION_PATCH, GO_VERSION_RC)
+    /// pair the Makefile variables must carry.  `line` is the major.minor
+    /// prefix the candidate was constrained to.  Examples within line 1.27:
+    /// "1.27.5" -> ("5", ""), "1.27" -> ("", ""), "1.27rc2" -> ("", "2").
+    /// Returns None when the version does not start with the line prefix.
+    fn decompose_go_version(line: &str, version: &str) -> Option<(String, String)> {
+        let rest = version.strip_prefix(line)?;
+        if rest.is_empty() {
+            return Some((String::new(), String::new()));
+        }
+        if let Some(p) = rest.strip_prefix('.') {
+            if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) {
+                return Some((p.to_string(), String::new()));
+            }
+            return None;
+        }
+        if let Some(rc) = rest.strip_prefix("rc") {
+            if !rc.is_empty() && rc.chars().all(|c| c.is_ascii_digit()) {
+                return Some((String::new(), rc.to_string()));
+            }
+        }
+        None
     }
 
     /// Check go.dev for Go toolchain versions.
@@ -4157,7 +4264,7 @@ impl UpstreamChecker {
             if is_rc && !include_prerelease {
                 continue;
             }
-            if !ver.starts_with(&format!("{}.", line)) && ver != line {
+            if Self::go_line_of(&ver) != line {
                 continue;
             }
             candidates.push((ver, rel));
@@ -4190,6 +4297,14 @@ impl UpstreamChecker {
         });
 
         let is_outdated = compare_versions(parsed.effective_version(), &version);
+        // Decompose the target version into the GO_VERSION_PATCH/RC variable
+        // pair when an upgrade is due.  GO_VERSION_MAJOR_MINOR never changes
+        // because candidates are constrained to the current line.
+        let go_write = if is_outdated {
+            Self::decompose_go_version(&line, &version)
+        } else {
+            None
+        };
         Ok(UpstreamInfo {
             pkg_name: parsed.pkg_name.clone(),
             current_version: parsed.pkg_version.clone(),
@@ -4206,14 +4321,16 @@ impl UpstreamChecker {
             hash_mismatch: None,
             latest_md5: None,
             // PKG_VERSION is a computed expression in golangX.Y Makefiles —
-            // never write it literally.  Version writes require the
-            // GO_VERSION_PATCH/RC decomposition, which is not yet modelled.
+            // never write it literally.  Version writes go into the
+            // decomposed GO_VERSION_PATCH/GO_VERSION_RC variables instead.
             write_pkg_version: None,
             write_pkg_real_version: None,
             introduce_real_version: None,
             phantom_version: false,
             write_pkg_source_version: None,
             write_pkg_src_version: None,
+            write_go_version_patch: go_write.as_ref().map(|(p, _)| p.clone()),
+            write_go_version_rc: go_write.as_ref().map(|(_, r)| r.clone()),
             write_pkg_source_date: None,
             write_pkg_git_short_commit: None,
             write_pkg_md5sum: None,
@@ -4281,6 +4398,8 @@ impl UpstreamChecker {
                 phantom_version: false,
                 write_pkg_source_version: None,
                 write_pkg_src_version: None,
+                write_go_version_patch: None,
+                write_go_version_rc: None,
                 write_pkg_source_date: None,
             write_pkg_git_short_commit: None,
                 latest_md5: None,
@@ -4339,6 +4458,8 @@ impl UpstreamChecker {
                 phantom_version: false,
                 write_pkg_source_version: None,
                 write_pkg_src_version: None,
+                write_go_version_patch: None,
+                write_go_version_rc: None,
                 write_pkg_source_date: None,
             write_pkg_git_short_commit: None,
                 latest_md5: None,
@@ -4409,6 +4530,8 @@ impl UpstreamChecker {
                 phantom_version: false,
                 write_pkg_source_version: None,
                 write_pkg_src_version: None,
+                write_go_version_patch: None,
+                write_go_version_rc: None,
                 write_pkg_source_date: None,
             write_pkg_git_short_commit: None,
                 latest_md5: None,
@@ -4450,6 +4573,8 @@ impl UpstreamChecker {
                 phantom_version: false,
                 write_pkg_source_version: None,
                 write_pkg_src_version: None,
+                write_go_version_patch: None,
+                write_go_version_rc: None,
                 write_pkg_source_date: None,
             write_pkg_git_short_commit: None,
                 latest_md5: None,
@@ -4516,6 +4641,8 @@ impl UpstreamChecker {
                 phantom_version: false,
                 write_pkg_source_version: None,
                 write_pkg_src_version: None,
+                write_go_version_patch: None,
+                write_go_version_rc: None,
                 write_pkg_source_date: None,
             write_pkg_git_short_commit: None,
                 latest_md5: None,
@@ -4570,6 +4697,8 @@ impl UpstreamChecker {
                 phantom_version: false,
                 write_pkg_source_version: None,
                 write_pkg_src_version: None,
+                write_go_version_patch: None,
+                write_go_version_rc: None,
                 write_pkg_source_date: None,
             write_pkg_git_short_commit: None,
                 latest_md5: None,
@@ -4640,6 +4769,8 @@ impl UpstreamChecker {
                 phantom_version: false,
                 write_pkg_source_version: None,
                 write_pkg_src_version: None,
+                write_go_version_patch: None,
+                write_go_version_rc: None,
                 write_pkg_source_date: None,
             write_pkg_git_short_commit: None,
                 latest_md5: None,
@@ -6470,6 +6601,18 @@ mod tests {
         assert!(out.contains("PKG_HASH:=d7985c8b2fdb86f1b34d3d72c3ce31b3fcf2fa9e11bef303e068ef1cc3eb5378"));
     }
 
+    #[test]
+    fn test_go_version_decomposition() {
+        use super::UpstreamChecker as U;
+        assert_eq!(U::decompose_go_version("1.27", "1.27.5"), Some(("5".into(), "".into())));
+        assert_eq!(U::decompose_go_version("1.27", "1.27"), Some(("".into(), "".into())));
+        assert_eq!(U::decompose_go_version("1.28", "1.28rc1"), Some(("".into(), "1".into())));
+        assert_eq!(U::decompose_go_version("1.27", "1.28.0"), None, "cross-line must never decompose");
+        assert_eq!(U::go_line_of("1.27.5"), "1.27");
+        assert_eq!(U::go_line_of("1.28rc1"), "1.28");
+        assert_eq!(U::go_line_of("1.27"), "1.27");
+    }
+
     #[tokio::test]
     #[ignore]
     async fn test_integration_golang_probe() {
@@ -6496,6 +6639,32 @@ mod tests {
         );
         // PKG_VERSION is a computed expression — must never be written.
         assert!(info.write_pkg_version.is_none());
+        // The write goes into the decomposed variables instead.
+        assert_eq!(info.write_go_version_patch.as_deref(), Some("5"));
+        assert_eq!(info.write_go_version_rc.as_deref(), Some(""));
+
+        // End-to-end: apply the update to a temp copy of the real Makefile
+        // and verify the exact resulting structure.
+        let tmp = std::env::temp_dir().join("golang-test-Makefile");
+        std::fs::copy(path, &tmp).unwrap();
+        let upd = crate::makefile_updater::MakefileUpdate {
+            go_version_patch: info.write_go_version_patch.clone(),
+            go_version_rc: info.write_go_version_rc.clone(),
+            pkg_hash: info.latest_hash_sha256.clone(),
+            ..Default::default()
+        };
+        let changed = crate::makefile_updater::update_makefile(&tmp, &upd).unwrap();
+        let out = std::fs::read_to_string(&tmp).unwrap();
+        assert!(out.contains("GO_VERSION_MAJOR_MINOR:=1.27\n"), "line var untouched:\n{}", out);
+        assert!(out.contains("GO_VERSION_PATCH:=5\n"), "patch bumped:\n{}", out);
+        assert!(out.contains("GO_VERSION_RC:=\n"), "rc stays empty");
+        assert!(out.contains("PKG_HASH:=72b8bac669666b1a72706f0703babf8936f316183afd4cdc479adb2a59b34779\n"), "hash written");
+        // PKG_VERSION/PKG_FILE_VERSION computed expressions must be untouched.
+        assert!(out.contains("PKG_VERSION:=$(GO_VERSION_MAJOR_MINOR)"), "computed version untouched");
+        assert!(changed.contains(&"GO_VERSION_PATCH".to_string()));
+        assert!(changed.contains(&"PKG_HASH".to_string()));
+        std::fs::remove_file(&tmp).ok();
+        std::fs::remove_file(tmp.with_extension("bak")).ok();
     }
 
     #[tokio::test]
@@ -7303,6 +7472,8 @@ mod tests {
             phantom_version: false,
             write_pkg_source_version: None,
             write_pkg_src_version: None,
+            write_go_version_patch: None,
+            write_go_version_rc: None,
             write_pkg_source_date: None,
             write_pkg_git_short_commit: None,
             write_pkg_md5sum: None,
