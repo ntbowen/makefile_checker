@@ -6,6 +6,19 @@
   (https://github.com/ntbowen/makefile_checker) — the user requires the remote
   to stay in sync with local work. Do not leave committed work unpushed.
 
+## Batch mode
+
+`makefile_checker --apply [--path DIR]... [--pkg NAME]... [--dry-run]` runs the
+full check-and-write pipeline without prompting: scan → parallel upstream
+check → select actionable packages (outdated-and-writeable, hash-mismatch
+repairs, stale companion-variable repairs) → fetch hash/commit through the
+SAME shared helpers as interactive mode (`fetch_update_hash`,
+`fetch_tracked_commit` — do not duplicate their artifact-identity logic) →
+`update_makefile`.  A hash-fetch failure skips the whole package rather than
+writing a version bump without its hash.  `--pkg` matches pkg_name or folder
+name, comma-separated or repeated.  Exit code is nonzero when any package
+errors.  `--help` prints usage.
+
 ## Verification commands
 
 - `cargo test --offline`

@@ -7,6 +7,7 @@ mod upstream;
 mod reporter;
 mod snapshot;
 mod interactive;
+mod batch;
 mod textwidth;
 
 use anyhow::Result;
@@ -38,5 +39,43 @@ async fn main() -> Result<()> {
         format!("v{}", env!("CARGO_PKG_VERSION")).dimmed(),
     );
 
+    // Non-interactive batch mode: --apply / --batch
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--apply" || a == "--batch") {
+        return run_batch(args).await;
+    }
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        print_usage();
+        return Ok(());
+    }
+
     interactive::run().await
+}
+
+fn print_usage() {
+    println!(
+        "Usage:\n  makefile_checker                 interactive mode\n  makefile_checker --apply [OPTIONS]   batch mode: check and write updates without prompting\n\nBatch options:\n  --path <dir>     scan this directory instead of configured search paths (repeatable)\n  --pkg <name>     only process these packages, exact name or folder (repeatable, comma-separated)\n  --dry-run        print what would be written without modifying any Makefile\n"
+    );
+}
+
+async fn run_batch(args: Vec<String>) -> Result<()> {
+    let mut paths = Vec::new();
+    let mut pkgs = Vec::new();
+    let mut dry_run = false;
+    let mut it = args.iter().skip_while(|a| *a != "--apply" && *a != "--batch").skip(1);
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--path" | "-p" => {
+                let Some(v) = it.next() else { anyhow::bail!("--path needs a value") };
+                paths.push(v.clone());
+            }
+            "--pkg" => {
+                let Some(v) = it.next() else { anyhow::bail!("--pkg needs a value") };
+                pkgs.extend(v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
+            }
+            "--dry-run" => dry_run = true,
+            other => anyhow::bail!("unknown batch option: {}", other),
+        }
+    }
+    batch::run(batch::BatchOptions { paths, pkgs, dry_run }).await
 }
