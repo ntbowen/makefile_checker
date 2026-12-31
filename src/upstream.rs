@@ -5779,6 +5779,44 @@ mod tests {
     use crate::makefile_parser::{ParsedMakefile, SourceType, TagTemplate};
 
     #[test]
+    fn test_git_mirror_network_error_is_retriable() {
+        // Exact failure shape reported by gitea.osmocom.org: a partial clone
+        // starts checkout, then the promisor blob fetch is cut off mid-transfer.
+        let err = anyhow::anyhow!(
+            "git clone failed (status exit status: 128): 正克隆到 'rtl-sdr-2.0.3'...\n\
+             错误：RPC 失败。curl 18 transfer closed with outstanding read data remaining\n\
+             fetch-pack: unexpected disconnect while reading sideband packet\n\
+             致命错误：index-pack 失败\n\
+             致命错误：无法从承诺者远程获取 7592debf927066a0731d3b07dc80eb15ddfd5cb2"
+        );
+        assert!(is_retriable_git_mirror_error(&err));
+
+        let deterministic = anyhow::anyhow!(
+            "git checkout failed (status exit status: 128): error: pathspec 'v9.9.9' did not match any file(s) known to git"
+        );
+        assert!(!is_retriable_git_mirror_error(&deterministic));
+    }
+
+    #[test]
+    fn test_git_mirror_tls_eof_is_retriable() {
+        let err = anyhow::anyhow!(
+            "git clone failed (status exit status: 128): 正克隆到 'libxkbcommon-1.14.0.beta2'...
+             致命错误：无法访问 'https://github.com/xkbcommon/libxkbcommon.git/'：TLS connect error: error:0A000126:SSL routines::unexpected eof while reading"
+        );
+        assert!(is_retriable_git_mirror_error(&err));
+    }
+
+    #[test]
+    fn test_github_api_tls_eof_is_retriable() {
+        let err = anyhow::anyhow!(
+            "fetch GitHub API: error sending request for url (https://api.github.com/repos/xkbcommon/libxkbcommon/commits?per_page=1): client error (Connect): tls handshake eof"
+        );
+        assert!(is_retriable_https_transport_error(&err));
+        let deterministic = anyhow::anyhow!("GitHub API error 404: Not Found");
+        assert!(!is_retriable_https_transport_error(&deterministic));
+    }
+
+    #[test]
     fn test_withv_rejects_compound_prefix_tag() {
         // ovpn-dco has tags like "linux-client-v15" alongside "v0.2.20251017".
         // WithV must NOT extract "15" from "linux-client-v15" via strip_tag_prefix.
@@ -5787,6 +5825,54 @@ mod tests {
         // Sanity: normal v-prefixed tag works fine
         let v2 = extract_version_from_tag("v0.2.20251017", &TagTemplate::WithV);
         assert_eq!(v2, "0.2.20251017");
+    }
+
+    #[test]
+    fn test_plain_tag_template_rejects_arbitrary_text_prefixes() {
+        assert_eq!(extract_version_from_tag("6.3.0", &TagTemplate::Plain), "6.3.0");
+        assert_eq!(extract_version_from_tag("demo-prpl-summit-2022", &TagTemplate::Plain), "");
+        assert_eq!(extract_version_from_tag("txn-snap-20040923", &TagTemplate::Plain), "");
+        assert_eq!(extract_version_from_tag("fixes-for-sf116-root", &TagTemplate::Plain), "");
+    }
+
+    #[test]
+    fn test_gitlab_selection_skips_incompatible_text_year_tags() {
+        fn tag(name: &str) -> GitLabTag {
+            GitLabTag {
+                name: name.to_string(),
+                commit: GitLabCommit { id: "0123456789abcdef".to_string() },
+            }
+        }
+
+        let prplmesh_tags = vec![
+            tag("demo-prpl-summit-2022"),
+            tag("6.3.0"),
+            tag("6.2.0"),
+            tag("5.0.6"),
+        ];
+        let (best, version) = select_gitlab_tag(
+            &prplmesh_tags,
+            &TagTemplate::Plain,
+            "6.2.0",
+            true,
+        ).expect("prplmesh should select a compatible tag");
+        assert_eq!(best.name, "6.3.0");
+        assert_eq!(version, "6.3.0");
+
+        let bogofilter_tags = vec![
+            tag("txn-snap-20040923"),
+            tag("bogofilter-1.3.0.rc2"),
+            tag("bogofilter-1.3.0.rc1"),
+            tag("bogofilter-1.2.5"),
+        ];
+        let (best, version) = select_gitlab_tag(
+            &bogofilter_tags,
+            &TagTemplate::Custom("bogofilter-${VERSION}".to_string()),
+            "1.3.0.rc2",
+            true,
+        ).expect("bogofilter should select a compatible tag");
+        assert_eq!(best.name, "bogofilter-1.3.0.rc2");
+        assert_eq!(version, "1.3.0.rc2");
     }
 
     #[test]
@@ -7126,6 +7212,68 @@ mod tests {
         assert!(is_prerelease_tag("1.0.0-dev"));
         assert!(is_prerelease_tag("1.0.0-nightly"));
         assert!(is_prerelease_tag("1.0.0.pre"));
+        assert!(is_prerelease_tag("llvmorg-24-init"));
+    }
+
+    #[test]
+    fn test_llvm_init_tag_is_excluded_from_stable_candidates() {
+        let raw_tags = ["llvmorg-24-init", "llvmorg-23.1.1"].map(|name| GithubTag {
+            name: name.to_string(),
+            commit: GithubTagCommit { sha: "test".to_string() },
+        });
+        let stable: Vec<&GithubTag> = raw_tags
+            .iter()
+            .filter(|tag| !is_prerelease_tag(&tag.name))
+            .collect();
+        let template = TagTemplate::Custom("llvmorg-${VERSION}".to_string());
+        let best = find_best_tag(&stable, &template, "23.1.0").unwrap();
+        assert_eq!(best.1, "23.1.1");
+    }
+
+    #[test]
+    fn test_intel_media_legacy_build_number_is_incompatible() {
+        assert!(versions_format_incompatible("26.4.4", "600.0132"));
+        assert!(!versions_format_incompatible("26.4.4", "26.4.5"));
+
+        let raw_tags = [
+            "intel-media-600.0132",
+            "intel-media-600.0131",
+            "intel-media-26.4.5",
+            "intel-media-26.4.4",
+        ].map(|name| GithubTag {
+            name: name.to_string(),
+            commit: GithubTagCommit { sha: "0123456789abcdef".to_string() },
+        });
+        let stable: Vec<&GithubTag> = raw_tags.iter().collect();
+        let template = TagTemplate::Custom("intel-media-${VERSION}".to_string());
+        let (tag, version) = find_best_tag(&stable, &template, "26.4.4")
+            .expect("current-generation intel-media tag should be selected");
+        assert_eq!(tag.name, "intel-media-26.4.5");
+        assert_eq!(version, "26.4.5");
+    }
+
+    #[test]
+    fn test_github_release_selection_filters_legacy_zero_padded_scheme() {
+        fn release(tag: &str) -> GithubRelease {
+            GithubRelease {
+                tag_name: tag.to_string(),
+                prerelease: false,
+                draft: false,
+                tarball_url: None,
+                assets: vec![],
+            }
+        }
+        let releases = vec![
+            release("intel-media-26.3.5"),
+            release("intel-media-600.0132"),
+        ];
+        let selected = select_github_release(
+            &releases,
+            &TagTemplate::Custom("intel-media-${VERSION}".to_string()),
+            false,
+            "26.4.4",
+        ).expect("current-generation release should be selected");
+        assert_eq!(selected.tag_name, "intel-media-26.3.5");
     }
 
     #[test]
@@ -8298,5 +8446,40 @@ PKG_HASH:=889729e3d720d3d50aecc11a7f28ad9a84d7eb32fa548e78f212640ac47f4932
         let best_stable = tags.iter().find(|(tag, _)| !is_prerelease_tag(tag));
         assert_eq!(best_stable.map(|(t, _)| t.as_str()), Some("v4.0.12"),
             "v4.0.12 should be the best stable tag");
+    }
+
+    /// Verify a controlled local fixture through OpenWrt's download.pl.
+    /// The previous version of this test used the live expat Makefile and
+    /// upstream release asset, making the unit suite fail whenever the external
+    /// package hash or mirror state changed.  A file:// fixture keeps the same
+    /// code path deterministic while still exercising download.pl itself.
+    #[tokio::test]
+    async fn test_hash_via_openwrt_download_pl_file_fixture() {
+        let root = Path::new("/run/media/zag/67671017-8ebc-495b-8b22-c4f3dad56dbd/zagwrt/openwrt-25.12");
+        if !root.join("scripts/download.pl").is_file() {
+            return;
+        }
+        let srcdir = tempfile::tempdir().unwrap();
+        let fname = "fixture-1.0.tar.gz";
+        let contents = b"deterministic download.pl fixture\n";
+        std::fs::write(srcdir.path().join(fname), contents).unwrap();
+
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(contents);
+        let expected = format!("{:x}", hasher.finalize());
+
+        let mut parsed = make_parsed("1.0");
+        parsed.path = root.join("feeds/packages/libs/fixture/Makefile");
+        parsed.source_file = Some(fname.to_string());
+        let source_url = format!("file://{}", srcdir.path().display());
+        parsed.source_urls = vec![source_url.clone()];
+        parsed.raw_vars.insert("PKG_SOURCE".to_string(), fname.to_string());
+        parsed.raw_vars.insert("PKG_SOURCE_URL".to_string(), source_url);
+
+        let checker = UpstreamChecker::new(None, 60, 3).unwrap();
+        let (mismatch, digest) = checker.verify_hash(&parsed, &expected).await.unwrap();
+        assert!(!mismatch, "download.pl fixture hash should match");
+        assert_eq!(digest, expected);
     }
 }

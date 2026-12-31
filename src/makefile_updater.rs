@@ -182,6 +182,16 @@ mod tests {
     }
 
     #[test]
+    fn test_replace_pkg_mirror_hash() {
+        let src = "PKG_MIRROR_HASH:=oldhash\n";
+        let upd = MakefileUpdate { pkg_mirror_hash: Some("newhash".into()), ..Default::default() };
+        let mut ch = vec![];
+        let out = apply_updates(src, &upd, &mut ch);
+        assert_eq!(out, "PKG_MIRROR_HASH:=newhash\n");
+        assert_eq!(ch, ["PKG_MIRROR_HASH"]);
+    }
+
+    #[test]
     fn test_derived_source_version_not_overwritten() {
         // lua-libmodbus: PKG_SOURCE_VERSION:=v$(PKG_VERSION) is derived,
         // must not be replaced with a literal even when write_pkg_source_version is set.
@@ -203,6 +213,33 @@ mod tests {
     #[test]
     fn test_no_change_when_not_requested() {
         let src = "PKG_VERSION:=1.0\nPKG_HASH:=abc\n";
+        // PKG_SRC_VERSION is rewritten in sync with PKG_VERSION (sqlite shape)
+        let content = "PKG_VERSION:=3.55.0\nPKG_SRC_VERSION:=3530400\n";
+        let mut changed = Vec::new();
+        let upd = MakefileUpdate {
+            pkg_version: Some("3.56.0".into()),
+            pkg_src_version: Some("3560000".into()),
+            ..Default::default()
+        };
+        let out = apply_updates(content, &upd, &mut changed);
+        assert!(out.contains("PKG_VERSION:=3.56.0"));
+        assert!(out.contains("PKG_SRC_VERSION:=3560000"));
+        assert!(!out.contains("3530400"));
+        assert!(changed.contains(&"PKG_SRC_VERSION".to_string()));
+
+        // PKG_GIT_SHORT_COMMIT keeps its trailing inline comment
+        let content = "PKG_GIT_SHORT_COMMIT:=88096ef # SHA1 used within the docker executables\n";
+        let mut changed = Vec::new();
+        let upd = MakefileUpdate {
+            pkg_git_short_commit: Some("57d3ebd".into()),
+            ..Default::default()
+        };
+        let out = apply_updates(content, &upd, &mut changed);
+        assert_eq!(
+            out,
+            "PKG_GIT_SHORT_COMMIT:=57d3ebd # SHA1 used within the docker executables\n"
+        );
+
         let upd = MakefileUpdate { pkg_version: Some("2.0".into()), ..Default::default() };
         let mut ch = vec![];
         let out = apply_updates(src, &upd, &mut ch);

@@ -2010,6 +2010,26 @@ PKG_MIRROR_HASH:=abc123\n";
     }
 
     #[test]
+    fn test_gitlab_bare_archive_ref_url() {
+        let st = detect_source_type(
+            "https://gitlab.freedesktop.org/slirp/libslirp/-/archive/v4.9.1",
+            "4.9.1",
+            "libslirp",
+            &HashMap::new(),
+        );
+        match &st {
+            SourceType::GitLab { host, owner, repo, tag_template } => {
+                assert_eq!(host, "gitlab.freedesktop.org");
+                assert_eq!(owner, "slirp");
+                assert_eq!(repo, "libslirp");
+                assert!(matches!(tag_template, TagTemplate::WithV));
+            }
+            other => panic!("bare GitLab archive ref URL should be GitLab, got {:?}", other),
+        }
+    }
+
+
+    #[test]
     fn test_bitbucket() {
         let st = detect("https://bitbucket.org/user/repo/get/v1.2.3.tar.gz");
         assert!(matches!(st, SourceType::BitBucket { .. }));
@@ -2428,6 +2448,23 @@ PKG_MIRROR_HASH:=abc123\n";
     }
 
     #[test]
+    fn test_fallback_bare_gitea_git_url_with_tag() {
+        let st = parse_fake(&[
+            ("PKG_SOURCE_PROTO", "git"),
+            ("PKG_SOURCE_URL", "https://gitea.osmocom.org/sdr/rtl-sdr"),
+            ("PKG_SOURCE_VERSION", "v1.0.0"),
+        ]);
+        match &st {
+            SourceType::Gitea { host, owner, repo, .. } => {
+                assert_eq!(host, "gitea.osmocom.org");
+                assert_eq!(owner, "sdr");
+                assert_eq!(repo, "rtl-sdr");
+            }
+            other => panic!("bare git-proto Gitea URL should be detected, got {:?}", other),
+        }
+    }
+
+    #[test]
     fn test_fallback_pypi_name() {
         let st = parse_fake(&[("PYPI_NAME", "cryptography")]);
         assert!(matches!(st, SourceType::PyPI { package } if package == "cryptography"),
@@ -2723,6 +2760,20 @@ PKG_MIRROR_HASH:=abc123\n";
     }
 
     #[test]
+    fn test_bogofilter_gitlab_version2_custom_template() {
+        let st = parse_fake(&[
+            ("PKG_NAME", "bogofilter"),
+            ("PKG_VERSION", "1.3.0.rc2"),
+            ("PKG_VERSION2", "1.3.0.rc1"),
+            ("PKG_SOURCE", "$(PKG_NAME)-$(PKG_NAME)-$(PKG_VERSION2).tar.bz2"),
+            ("PKG_SOURCE_URL", "https://gitlab.com/bogofilter/bogofilter/-/archive/$(PKG_NAME)-$(PKG_VERSION2)"),
+        ]);
+        assert!(matches!(st, SourceType::GitLab { tag_template: TagTemplate::Custom(ref tmpl), .. }
+            if tmpl == "bogofilter-${VERSION}"),
+            "PKG_VERSION2-based archive ref should infer bogofilter custom tag template, got {:?}", st);
+    }
+
+    #[test]
     fn test_obfs4proxy_gitlab_with_pkg_name() {
         // PKG_SOURCE_URL:=https://gitlab.com/yawning/obfs4/-/archive/$(PKG_NAME)-$(PKG_VERSION)/
         // After expansion: .../archive/obfs4proxy-0.0.14/
@@ -2785,6 +2836,18 @@ PKG_MIRROR_HASH:=abc123\n";
         assert!(matches!(st, SourceType::GnuMirror { mirror, package }
             if mirror == "APACHE" && package == "apr"),
             "@APACHE/<name>/ should give GnuMirror");
+    }
+
+    #[test]
+    fn test_plain_download_directory_with_source_file_is_directory_listing() {
+        let st = parse_fake(&[
+            ("PKG_NAME", "parted"),
+            ("PKG_VERSION", "3.8"),
+            ("PKG_SOURCE", "$(PKG_NAME)-$(PKG_VERSION).tar.xz"),
+            ("PKG_SOURCE_URL", "https://ftp.gnu.org/gnu/parted/"),
+        ]);
+        assert!(matches!(st, SourceType::DirectoryListing { ref base_url, .. } if base_url == "https://ftp.gnu.org/gnu/parted/"),
+            "plain download directory with PKG_SOURCE should give DirectoryListing, got {:?}", st);
     }
 
     #[test]
