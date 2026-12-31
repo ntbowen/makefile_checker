@@ -2073,8 +2073,28 @@ impl UpstreamChecker {
                     &upstream_url,
                 ))
             },
-            SourceType::CustomUrl { url } =>
-                Ok(self.unknown_info_with_url(parsed, "custom-url", url)),
+            SourceType::CustomUrl { url } => {
+                // Many upstreams are plain download directories whose Makefile
+                // URL merely lacks the trailing slash the DirectoryListing
+                // classifier requires (humdi.net/vnstat).  Attempt a directory
+                // listing first — exact-shape artifact matching keeps this
+                // fail-closed, and a fetch failure falls through to the
+                // Repology/Anitya metadata fallback like any other
+                // directory-less upstream.  URLs already pointing at a file
+                // (archive extension present) are never directories.
+                if archive_extension(url).is_some() {
+                    Ok(self.unknown_info_with_url(parsed, "custom-url", url))
+                } else {
+                    let base = if url.ends_with('/') {
+                        url.clone()
+                    } else {
+                        // url::Url::join replaces the last path segment unless
+                        // the base ends in '/', so the slash is mandatory.
+                        format!("{}/", url)
+                    };
+                    self.check_directory_listing(parsed, &base).await
+                }
+            },
             SourceType::DirectoryListing { base_url, pattern: _ } =>
                 self.check_directory_listing(parsed, base_url).await,
             SourceType::Unknown => Ok(self.unknown_info(parsed, "unknown source")),
@@ -6611,6 +6631,33 @@ mod tests {
         assert_eq!(U::go_line_of("1.27.5"), "1.27");
         assert_eq!(U::go_line_of("1.28rc1"), "1.28");
         assert_eq!(U::go_line_of("1.27"), "1.27");
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_integration_vnstat2_probe() {
+        use crate::makefile_parser::parse_makefile;
+        use std::path::Path;
+        let path = Path::new("/home/zag/OpenWrt/package/zagwrt/master/packages/net/vnstat2/Makefile");
+        if !path.exists() { return; }
+        let parsed = parse_makefile(path).unwrap().unwrap();
+        eprintln!("vnstat2 source_type={:?} version={:?} file={:?}",
+            parsed.source_type, parsed.pkg_version, parsed.source_file);
+        eprintln!("vnstat2 urls={:?} hash={:?}", parsed.source_urls, parsed.pkg_hash);
+        let cfg = crate::config::Config::load();
+        let checker = UpstreamChecker::new(cfg.github_token.as_deref(), 60, 1).unwrap();
+        let rule = PkgRule::default();
+        let info = checker.check(&parsed, &rule).await;
+        eprintln!("vnstat2 latest={:?} hash={:?} err={:?} outdated={:?} backend={} mismatch={:?}",
+            info.latest_version, info.latest_hash_sha256, info.check_error,
+            info.is_outdated, info.source_backend, info.hash_mismatch);        assert_eq!(info.latest_version.as_deref(), Some("2.14"));
+        assert_eq!(info.is_outdated, Some(false));
+        assert_eq!(
+            info.latest_hash_sha256.as_deref(),
+            Some("8ba2119b3c6f780775135f9c9fa7236867da67e2f93649f1313319b9cf48f87c"),
+        );
+        assert_eq!(info.hash_mismatch, Some(true));
+        assert_eq!(info.source_backend, "directory-listing");
     }
 
     #[tokio::test]

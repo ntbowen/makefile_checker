@@ -192,6 +192,16 @@ source-type special cases:
   write_go_version_patch/rc, and never touches GO_VERSION_MAJOR_MINOR because
   candidates are line-constrained.  Cross-line versions decompose to None and
   produce no write.
+- `vnstat2` / trailing-slash-less download directories: the parser classifies
+  plain URLs without a trailing slash as CustomUrl, but many such upstreams
+  ARE plain download directories (humdi.net/vnstat serves a full index — the
+  server redirects to the slash form).  CustomUrl now attempts a directory
+  listing with a normalized trailing slash unless the URL already points at a
+  file (archive extension).  The slash normalization is load-bearing:
+  url::Url::join replaces the last path segment of a slash-less base, which
+  would construct artifact URLs missing the directory component.  Correct
+  `vnstat-2.14.tar.gz` SHA-256:
+  `8ba2119b3c6f780775135f9c9fa7236867da67e2f93649f1313319b9cf48f87c`.
 - `tailscale` phantom false positive (fixed): the probe URL was built from
   the normalised source_urls (trailing '?' stripped) producing a bogus
   ".../v1.107.0-pre/tailscale-...tar.gz" directory path → 404 → false phantom
