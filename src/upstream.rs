@@ -6281,6 +6281,34 @@ mod tests {
 
     #[tokio::test]
     #[ignore]
+    async fn test_integration_libwebsockets_codeload() {
+        use crate::makefile_parser::parse_makefile;
+        use std::path::Path;
+        let path = Path::new("/run/media/zag/67671017-8ebc-495b-8b22-c4f3dad56dbd/zagwrt/openwrt-25.12/feeds/packages/libs/libwebsockets/Makefile");
+        if !path.exists() { return; }
+        let parsed = parse_makefile(path).unwrap().unwrap();
+        eprintln!("lws source_type={:?} urls={:?} file={:?} hash={:?}", parsed.source_type, parsed.source_urls, parsed.source_file, parsed.pkg_hash);
+        let cfg = crate::config::Config::load();
+        let checker = UpstreamChecker::new(cfg.github_token.as_deref(), 60, 1).unwrap();
+        let rule = PkgRule { include_prerelease: true, ..PkgRule::default() };
+        let info = checker.check(&parsed, &rule).await;
+        eprintln!("lws latest={:?} tag={:?} tarball={:?} hash={:?} err={:?} phantom={:?} mismatch={:?} outdated={:?}",
+            info.latest_version, info.latest_tag, info.upstream_tarball_url,
+            info.latest_hash_sha256, info.check_error, info.phantom_version,
+            info.hash_mismatch, info.is_outdated);
+        // The valgrind-clean non-version tag must not poison discovery.
+        assert_eq!(info.latest_version.as_deref(), Some("5.1.0"));
+        assert_eq!(info.latest_tag.as_deref(), Some("v5.1.0"));
+        // Matches upstream OpenWrt master's PKG_HASH exactly.
+        assert_eq!(info.hash_mismatch, Some(false));
+        assert_eq!(
+            info.latest_hash_sha256.as_deref(),
+            Some("9acbba00aaa9e6178ae09c6f920d95449b527c1417e81d2cdd4103bc6d64d13f"),
+        );
+    }
+
+    #[tokio::test]
+    #[ignore]
     async fn test_integration_syslog_ng_release_asset_url_and_hash() {
         use crate::makefile_parser::parse_makefile;
         use std::path::Path;
