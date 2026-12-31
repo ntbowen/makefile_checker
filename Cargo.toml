@@ -1,6 +1,6 @@
 [package]
 name = "makefile_checker"
-version = "0.1.103"
+version = "0.1.119"
 edition = "2021"
 description = "OpenWrt Makefile upstream version checker"
 authors = ["zagwrt"]
@@ -50,5 +50,10 @@ urlencoding = "2"
 semver = "1"
 # SHA-256 for PKG_HASH verification
 sha2 = "0.10"
+# MD5 for PKG_MD5SUM verification
+md-5 = "0.10"
 # time
 chrono = { version = "0.4", features = ["serde"] }
+# temporary directories for OpenWrt download.pl integration
+tempfile = "3"
+unicode-width = "0.2.2"

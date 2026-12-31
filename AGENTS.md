@@ -1,0 +1,230 @@
+# makefile_checker agent notes
+
+## Verification commands
+
+- `cargo test --offline`
+- `cargo build --release --offline`
+- `git diff --check`
+
+Network-backed integration tests are marked `#[ignore]`; run them selectively with
+`cargo test --offline <test-name> -- --ignored --nocapture`.
+
+## Upstream/hash detection invariants
+
+These rules are distilled from real package failures. Preserve them when adding new
+source-type special cases:
+
+1. Artifact identity is authoritative. Never substitute a different artifact kind
+   when a download or API call fails:
+   - uploaded `/releases/download/` asset != GitHub codeload auto-archive;
+   - OpenWrt git mirror tarball != forge-generated codeload archive;
+   - `.tar.gz` != `.tar.xz` != `.tar.bz2`, even when their uncompressed contents match.
+2. For GitHub uploaded release assets, prefer the API-provided asset `digest`
+   (`sha256:<hex>`) over re-downloading the asset solely to calculate `PKG_HASH`.
+   Use it only for the exact selected release asset; otherwise fall back to the
+   normal download path.
+3. A release-asset package must never fall back to tags/codeload. If no matching
+   uploaded asset exists, report that explicitly. Tags fallback is valid only for
+   packages whose Makefile already consumes codeload/archive URLs.
+4. Network/TLS/mirror failures must not change artifact selection semantics. Retry
+   the same authoritative artifact; fail explicitly if it cannot be obtained.
+5. GitHub API ordering is not version ordering. Extract versions and sort/compare
+   them explicitly instead of taking the first API result.
+6. Preserve exact upstream tag spelling for URLs and `PKG_SOURCE_VERSION`; use
+   normalized versions only for comparison and `PKG_VERSION` writing.
+7. Treat tag/version transforms as first-class cases: prefixes, `v` prefix,
+   dot/underscore conversion, dot removal, hyphen/dot pre-release normalization,
+   and package-specific version variables.
+8. Asset filename shapes can migrate upstream (for example a filename component is
+   dropped). Prefer exact old-shape matches, then progressively shortened prefix
+   shapes, while still excluding binary/architecture artifacts.
+9. Detect incompatible versioning schemes before ordering. Fixed-width zero-padded
+   build numbers such as `0132` are not necessarily comparable with normal semver.
+10. Only a full 40-character hexadecimal string is a commit hash for update logic.
+    Long tag names, short hashes, and derived tag expressions are not commits.
+11. Mirror lag is not upstream absence. OpenWrt mirrors may lack a brand-new file;
+    that is a availability problem, not evidence that the upstream asset URL is wrong.
+12. Turn every real-world bad sample into a deterministic fixture test first, then
+    optionally keep a live ignored integration test. Do not encode one-off package
+    hacks when the sample represents a reusable rule.
+
+## Known verification examples
+
+- `nghttp2`: uploaded `nghttp2-1.72.0.tar.xz` digest is
+  `19c0d906518f5bdd83d15a682380c5feada51af719ba80060d0d8b770ee7ef6e`; the codeload
+  archive hash is different and must not be used.
+- `curl`: tag `curl-8_24_0` carries uploaded asset `curl-8.24.0.tar.xz` with digest
+  `fc2186817a3966cc99567da5d7284bcd5ed0538d654a634f666ebeeeebe4b174`.
+- `xz`: release `v5.8.5` carries several compression formats; the exact Makefile
+  artifact `xz-5.8.5.tar.bz2` has digest
+  `68510a9bfaf7ab6b76d2020dcbe1500d8d242b2f5fcb1402e18d31e3b8b58273`. Do not use
+  the sibling `.tar.gz` or `.tar.xz` assets.
+- `zstd`: the `facebook/zstd` repository redirects to `meta/zstd`; use the
+  redirected API response but still select the exact Makefile artifact. Release
+  `v1.6.0` asset `zstd-1.6.0.tar.gz` has digest
+  `2ba599ae2a257976278e7e71e998433a387bfd18aa7b78678229fd5d84f5e9b8`. Sidecar
+  `.sha256` and `.sig` files are not source archives.
+- `expat`: tag `R_2_11_0` (underscore-substituted) ships five compression formats
+  (`.tar.bz2`/`.tar.bz3`/`.tar.gz`/`.tar.lz`/`.tar.xz`) plus Windows binaries in one
+  release; the exact Makefile artifact `expat-2.11.0.tar.gz` has digest
+  `b3e3fcbb629e4d357a9cc0af5b146b85959bcf1cefe87e529d2c0a9234be737f`. Sibling
+  formats and `.asc` sidecars must never be substituted.
+- `libffi`: release `v3.8.3` mixes the source tarball with msvc binary zips
+  (`libffi-3.8.3-arm64-msvc-binaries.zip` etc.); the exact Makefile artifact
+  `libffi-3.8.3.tar.gz` has digest
+  `ec4eced49619165c5a18a66b00a0a501250e74eb1b0e7b6547c8beabf95a98e2`.
+- `libseccomp`: release `v2.6.2` uses `.SHA256SUM` / `.SHA256SUM.asc` sidecars in
+  addition to `.asc`; none of them are source artifacts. The exact Makefile
+  artifact `libseccomp-2.6.2.tar.gz` has digest
+  `6b845d352c6d7887d8d134c43d86850d40f5dcee11ad1675c18197ae4d869d42`.
+- `containerd`/`dockerd`/`docker` (codeload archives): when the Makefile itself
+  declares a codeload tarball, that IS the artifact identity — do not "upgrade"
+  it to a release asset even when the project also publishes releases. Verified
+  hashes: containerd-2.4.4 `2b0627201f26aae996f7b38497be1b1468b15f686a1222be3fd9f6cf1e7fe4f0`,
+  dockerd-29.10.2 `caf374d29b3436b06a77c6878d305df061aab2c5fbac493f28ca4a5b257f5e5b`,
+  docker-29.10.2 `484b866122bdd9a6487cba611b1dc8cd0fa1f5103555ea6fcfd313f3350b486b`.
+- `PKG_GIT_SHORT_COMMIT`: must be the *peeled commit* of the release tag
+  (matching `git fetch <tag>` + `git rev-parse --short=7 HEAD` semantics used by
+  `utils/dockerd/git-short-commit.sh`), never the annotated tag object sha.
+  Example: docker/cli `v29.10.2` tag object is `42ad5c95...` but the correct
+  short commit is `57d3ebd` (peeled commit `57d3ebd5...`); moby `docker-v29.10.2`
+  peels to `d47b472`. The GitHub tags API already reports the peeled commit.
+  Stale values are repaired even without a version bump, and trailing inline
+  comments on the variable line must be preserved when rewriting.
+- `libsodium`: dual-mirror Makefile (plain directory `download.libsodium.org`
+  plus GitHub release asset mirror with `1.0.23-RELEASE` tag suffix). Both
+  mirrors carry the same artifact; `libsodium-1.0.23.tar.gz` has SHA-256
+  `7a43b97568d3a6b6dbfe1ccef8f13a7a0a04d8ec06499c0353014d5bfe47adf4`. The
+  release also ships a *different artifact* `libsodium-1.0.23-mingw.tar.gz`
+  that shares both prefix and extension — exact filename matching must reject
+  it — plus `.minisig`/`.minisig2` sidecar types.
+- `sqlite`: upstream versions have two forms — dotted `3.55.0` (PKG_VERSION,
+  used by metadata sources like Anitya) and the numeric amalgamation encoding
+  `3550000` (PKG_SRC_VERSION, `X*1000000+Y*10000+Z*100`, used in the artifact
+  filename). sqlite.org serves files but no directory index, so version
+  discovery falls back to Repology/Anitya; the artifact URL is then rebuilt by
+  substituting the encoded version inside the exact PKG_SOURCE filename shape.
+  When bumping PKG_VERSION the checker must re-encode and write PKG_SRC_VERSION
+  in the same edit; a Makefile whose PKG_SRC_VERSION is stale relative to
+  PKG_VERSION is inconsistent and gets repaired even without a version bump.
+  `sqlite-autoconf-3550000.tar.gz` has SHA-256
+  `1d9c4569215c99f8e8e1c4a8aa405a89105de45bb1ce010a6bfba9dfa74049e8` (note:
+  sqlite.org publishes SHA3-256 on its download page, OpenWrt uses SHA-256).
+  Other PKG_SRC_VERSION transforms: hyphenated dates (quickjs, dot-to-hyphen)
+  are derivable; independent upstream versions (lua-bit32) are not and must
+  never be auto-written.
+- `parted`: plain download directories must be scanned using the exact
+  `PKG_SOURCE` filename shape, including compression extension. `parted-3.8.tar.xz`
+  has SHA-256 `a2b7811f47b0ddb1f7b1d0aa456f7c1270da70708ce231c2fe054c7199eafa63`;
+  do not invent or substitute a `.tar.gz` artifact.
+- `sing-box` / apk-invalid upstream versions: apk parses the last `-` in a
+  package version as the revision separator, so hyphenated upstream versions
+  (`1.15.0-beta.6`, `38.0-rc1`) cannot be written into PKG_VERSION verbatim —
+  `apk mkpkg` fails with "package version is invalid".  The checker therefore
+  never writes such versions literally.  Two mechanisms:
+  (a) Makefiles already using the split pattern (PKG_VERSION derives from
+      PKG_REAL_VERSION through a subst chain) get the write redirected to
+      PKG_REAL_VERSION, and version comparison runs against PKG_REAL_VERSION
+      (`effective_version`) since PKG_VERSION is the mangled form.
+  (b) Plain Makefiles get a structural transformation (`introduce_real_version`):
+      PKG_REAL_VERSION is inserted carrying the raw upstream version,
+      PKG_VERSION becomes a subst chain, every other `$(PKG_VERSION)` reference
+      is repointed to PKG_REAL_VERSION (those references are upstream-facing —
+      source filename, download URL, ldflags — while the apk-safe value is
+      consumed only by packaging metadata), and a variant-aware PKG_BUILD_DIR
+      is inserted before the hash line when the Makefile has none (the tarball
+      still extracts to a directory named after the REAL version).
+  Transformation rules (`src/apk_version.rs`): prerelease keywords
+  `-alpha`/`-beta`/`-rc`/`-pre` map to apk's native prerelease suffixes
+  (`-beta.6` → `_beta6`, folding the dot), which sort before the bare release;
+  non-prerelease hyphens become dots (`6.12.20-2.0.0` → `6.12.20.2.0.0`) so
+  they sort after.  The transformation is also applied as a repair when the
+  package is up-to-date but its literal PKG_VERSION is itself apk-invalid —
+  such a Makefile cannot build at all.  Verified byte-identical against the
+  maintainer-fixed net/sing-box Makefile.  Also applied to 3proxy
+  (`1.1.0-pre3` → `_pre3` split) as a repair of an up-to-date but
+  unbuildable package — hash/artifact untouched, only structure rewritten.
+- `syslog-ng`: second instance of the fuse3 asset-vs-codeload trap — the
+  Makefile's `1c74b429...` is the autogenerated codeload digest while the
+  declared `releases/download/` URL serves the uploaded asset whose correct
+  SHA-256 is `aba5e2d59185974c6fcfa3ea0b9841d51e11d5ed5563809aa2049cb3993db13b`.
+  Tags API surface is messy here (v3.5.x maintenance tags sort first) but
+  irrelevant: release-asset packages use the releases API, not the tags API.
+- `liburing` / half-done manual apk workaround breaks the tag: the packager
+  hashed the REAL rc artifact (`liburing-2.16-rc1` codeload, correct digest
+  `db75776c`) but wrote `PKG_VERSION:=2.16.rc1` with a DOT to dodge apk
+  hyphen rules — the constructed tag `liburing-2.16.rc1` does not exist
+  (404), so the package could never download.  This is the anti-pattern the
+  REAL_VERSION split solves properly: never rewrite the version string the
+  URL is built from.  Correct fix was the 2.16 final upgrade: codeload
+  `liburing-2.16` SHA-256
+  `6120bdc3e5ee45ac05a55016355524c2532c3de9f62b945132b723ddf0d7604a`.
+  Note codeload tarballs of `liburing-X` tags extract to
+  `liburing-liburing-X/`, hence the doubled PKG_BUILD_DIR.
+- `fuse3` / uploaded release asset vs autogenerated codeload tarball: libfuse
+  uploads a real dist asset `fuse-X.Y.Z.tar.gz` to each release AND GitHub
+  autogenerates a codeload tarball under the same-looking name — different
+  bytes, different hashes.  For 3.18.3: asset = `bcd19582...` (2.58 MB),
+  codeload = `a26f46ed...` (1.01 MB).  The Makefile declares the
+  `releases/download/` URL, so artifact identity is the asset and the correct
+  hash is `bcd19582c5e30f7fe45dd86a5540e998590aa01903afc7ebcbeea6c8ac5421ee`;
+  `a26f46ed` in the Makefile was the codeload digest — wrong artifact for the
+  declared URL (this was the "fuse/fuse3 bump broke" root cause).
+- `php8` / directory-listing backends surface verified digests: php.net
+  serves NO directory index (`/distributions/` returns 500), so version
+  metadata falls back to Repology/Anitya while artifact identity stays with
+  the exact PKG_SOURCE shape.  `verify_hash` computes the digest of the
+  downloaded artifact on the not-outdated path — since 0.1.119 that digest is
+  no longer discarded but populates `latest_hash_sha256`, so a flagged
+  `hash_mismatch` can actually be repaired (previously the correct hash was
+  computed and thrown away).  Correct `php-8.6.1.tar.xz` SHA-256:
+  `0f10e14e6ba8727db99623ec63f71db63f7057bb64553b6da5b6332673cb95dd`.
+- `libjpeg-turbo`: densest binary-installer trap family — one release ships
+  Windows `.exe` installers (gcc/vc x x86/x64/arm64), macOS `.dmg` including
+  `libjpeg-turbo-ios-X.Y.Z.dmg` with the version in the middle, all sharing
+  the exact `libjpeg-turbo-X.Y.Z` prefix, plus `.sig` sidecars.  Correct:
+  `libjpeg-turbo-3.2.2.tar.gz` SHA-256
+  `6d47c2b56790451c118a7a5d6a905c7a0f0ca51ba7adeaf5321f576d95ed385a`.
+- `yaml` (libyaml) / phantom versions and upstream migration: the package
+  carried PKG_VERSION 1.1.2 which never existed upstream (libyaml has no 1.x
+  series — pyyaml.org 404s), almost certainly written from a wrong metadata
+  association.  The declared pyyaml.org download directory is abandoned
+  (stalls at 0.2.5) while the real upstream moved to GitHub releases
+  (0.2.7, proper dist assets); even anitya's libyaml project lags at 0.2.5,
+  and repology mixes PyYAML 6.x versions into the libyaml listing.  Two
+  rules follow: (1) when is_newer fires, probe the declared artifact URL —
+  a 404 means the version exists nowhere and the Makefile is broken, not
+  "locally newer" (phantom_version, surfaced in the report; inconclusive
+  probes never accuse); (2) metadata sources are advisory — artifact
+  existence is the ground truth.  Correct hash for the GitHub asset
+  `yaml-0.2.7.tar.gz`: `0c39256b8be0fc689f5c7bfdea1bc9f3fb1fd648468fd3cc6fd375e09ffb6f13`.
+- `shadow`: densest artifact trap family — one release ships
+  `shadow-X.tar.xz`/`.tar.gz` dist tarballs plus `shadow-X_src.tar`/
+  `_src.tar.gz` (different artifacts sharing the exact name prefix) plus
+  `.asc` sidecars for each.  The historical wrong PKG_HASH `d3ba5551...`
+  was the digest of `shadow-4.21.1_src.tar.gz` — wrong artifact, right-
+  looking prefix.  Correct: `shadow-4.21.1.tar.xz` SHA-256
+  `152995040083fff50aab77be76e674efe1dab32958e03deb37f8cbd06efb0e5a`.
+- `libpam`: release assets use the upstream project capitalization
+  (`Linux-PAM-1.7.4.tar.xz`) which differs from PKG_NAME (`libpam`) — asset
+  selection must be driven by the exact PKG_SOURCE filename shape, never by
+  PKG_NAME.  `Linux-PAM-1.7.4.tar.xz` has SHA-256
+  `c343f85891c6fbdd039599612a63144a4c6ebc1b74cad7cfd1e49315d67c0ab2`;
+  `.asc` sidecar present.
+- `libcap-ng` / mirror filename collisions: OpenWrt mirrors cache downloads
+  by filename only, so a PKG_SOURCE that is a bare version (`v1.0.tar.gz`)
+  collides across every project sharing that version — a real case:
+  `sources.openwrt.org/v1.0.tar.gz` serves *mktorrent*'s tarball (SHA-256
+  `ab1c42a7fc9f...`, 23 KB), not libcap-ng's (279 KB).  Hashing a mirror
+  download therefore yields the wrong project's digest, and had that digest
+  been written into PKG_HASH the build would have accepted mktorrent and
+  compiled it as libcap-ng.  The correct codeload artifact hash is
+  `c6d1d1bff16023846300bf73b6b06339a1c0753a9c0557500bc3d71e7764f865`; the
+  package fix also renames PKG_SOURCE to include the package name (bytes are
+  identical — codeload ignores the filename after `?`).  The checker detects
+  this shape (`source_filename_collision_risk`: expanded filename stem is
+  exactly the version, optional v prefix) and surfaces a note in the report.
+- `protobuf`: release API ordering is not semver ordering; asset filename shapes may
+  drop components such as `protobuf-cpp` -> `protobuf`.
+- `intel-media-driver`: legacy fixed-width build tags such as `600.0132` must not
+  outrank current `26.x` releases.
