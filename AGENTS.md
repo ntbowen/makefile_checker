@@ -1,5 +1,11 @@
 # makefile_checker agent notes
 
+## Git workflow
+
+- After every commit-worthy change, also push to `origin/main`
+  (https://github.com/ntbowen/makefile_checker) — the user requires the remote
+  to stay in sync with local work. Do not leave committed work unpushed.
+
 ## Verification commands
 
 - `cargo test --offline`
