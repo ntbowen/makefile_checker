@@ -163,6 +163,17 @@ source-type special cases:
   maintainer-fixed net/sing-box Makefile.  Also applied to 3proxy
   (`1.1.0-pre3` → `_pre3` split) as a repair of an up-to-date but
   unbuildable package — hash/artifact untouched, only structure rewritten.
+- `golangX.Y` / go.dev JSON backend: go.dev serves no directory index but
+  publishes canonical machine-readable releases at `/dl/?mode=json` with
+  per-file sha256 digests — the authoritative hash source (like GitHub API
+  asset digests, no download needed).  Two structural constraints: (1) the
+  packages are LINE-TRACKING — golang1.27 must never cross into 1.28.x — so
+  candidates are constrained to the current major.minor; (2) PKG_VERSION is a
+  COMPUTED EXPRESSION of `GO_VERSION_MAJOR_MINOR`/`GO_VERSION_PATCH`/
+  `GO_VERSION_RC` (with `PKG_FILE_VERSION` re-encoding `rcN` shapes for the
+  filename) — a literal version write would destroy the structure, so the
+  backend never offers one; proper writes require modelling the decomposed
+  variables (not yet implemented).
 - `tailscale` phantom false positive (fixed): the probe URL was built from
   the normalised source_urls (trailing '?' stripped) producing a bogus
   ".../v1.107.0-pre/tailscale-...tar.gz" directory path → 404 → false phantom

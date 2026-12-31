@@ -2009,10 +2009,7 @@ impl UpstreamChecker {
             SourceType::UrlRegex { url, regex } =>
                 self.check_url_regex(parsed, url, regex).await,
             SourceType::GoLang =>
-                Ok(self.unknown_info_with_url(
-                    parsed, "golang-dl",
-                    "https://go.dev/dl/",
-                )),
+                self.check_golang(parsed, rule.include_prerelease).await,
             SourceType::GoogleSource { repo_url } =>
                 Ok(self.unknown_info_with_url(parsed, "googlesource", repo_url)),
             SourceType::Freedesktop { project } => {
@@ -4104,6 +4101,125 @@ impl UpstreamChecker {
             format_mismatch: false,
             is_newer: false,
         }
+    }
+
+    /// Check go.dev for Go toolchain versions.
+    ///
+    /// go.dev serves no directory index but publishes a canonical machine-
+    /// readable release list at /dl/?mode=json with per-file sha256 digests
+    /// — the authoritative hash source, no download needed.  golangX.Y
+    /// packages are LINE-TRACKING: golang1.27 must never be bumped into the
+    /// 1.28 line, so candidates are constrained to the current version's
+    /// major.minor.  PKG_VERSION in these Makefiles is a computed expression
+    /// of GO_VERSION_MAJOR_MINOR/PATCH/RC, so no literal PKG_VERSION write is
+    /// ever offered here.
+    async fn check_golang(&self, parsed: &ParsedMakefile, include_prerelease: bool) -> Result<UpstreamInfo> {
+        #[derive(serde::Deserialize)]
+        struct GoFile {
+            filename: String,
+            sha256: Option<String>,
+            kind: Option<String>,
+        }
+        #[derive(serde::Deserialize)]
+        struct GoRelease {
+            version: String,
+            stable: Option<bool>,
+            files: Option<Vec<GoFile>>,
+        }
+
+        let resp = self.plain_client
+            .get("https://go.dev/dl/?mode=json")
+            .send().await.context("fetch go.dev dl json")?
+            .error_for_status().context("go.dev dl HTTP error")?
+            .json::<Vec<GoRelease>>().await.context("parse go.dev dl json")?;
+
+        // Strip the "go" prefix: "go1.27.5" -> "1.27.5", "go1.28rc1" -> "1.28rc1".
+        let strip = |v: &str| v.strip_prefix("go").unwrap_or(v).to_string();
+
+        // Constrain to the current major.minor line (golangX.Y packages must
+        // not cross lines).
+        let current = parsed.effective_version();
+        let line: String = {
+            let mut parts = current.split('.');
+            match (parts.next(), parts.next()) {
+                (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() => format!("{}.{}", a, b),
+                _ => current.to_string(),
+            }
+        };
+
+        let mut candidates: Vec<(String, &GoRelease)> = Vec::new();
+        for rel in &resp {
+            let ver = strip(&rel.version);
+            if ver.is_empty() || !ver.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+                continue;
+            }
+            let is_rc = ver.contains("rc") || ver.contains("beta");
+            if is_rc && !include_prerelease {
+                continue;
+            }
+            if !ver.starts_with(&format!("{}.", line)) && ver != line {
+                continue;
+            }
+            candidates.push((ver, rel));
+        }
+        candidates.sort_by(|a, b| version_cmp(&b.0, &a.0));
+        let Some((version, rel)) = candidates.into_iter().next() else {
+            return Err(anyhow::anyhow!("no go.dev releases found in {} line", line));
+        };
+
+        // Exact source artifact: go<version-in-file-shape>.src.tar.gz.  The
+        // file shape uses "rcN" without dot for RCs and dotted patch — the
+        // JSON filename is authoritative, so match by kind==source and pick
+        // the sha256 published alongside it.
+        let src_file = rel.files.as_ref().and_then(|files| {
+            files.iter().find(|f| {
+                f.kind.as_deref() == Some("source")
+                    || f.filename.ends_with(".src.tar.gz")
+            })
+        });
+        let (tarball_name, hash) = match src_file {
+            Some(f) => (Some(f.filename.clone()), f.sha256.clone()),
+            None => (None, None),
+        };
+        let tarball_url = parsed.source_urls.first().map(|base| {
+            let base = base.trim_end_matches('/');
+            match &tarball_name {
+                Some(name) => format!("{}/{}", base, name),
+                None => base.to_string(),
+            }
+        });
+
+        let is_outdated = compare_versions(parsed.effective_version(), &version);
+        Ok(UpstreamInfo {
+            pkg_name: parsed.pkg_name.clone(),
+            current_version: parsed.pkg_version.clone(),
+            latest_version: Some(version.clone()),
+            latest_tag: Some(version.clone()),
+            latest_commit: None,
+            upstream_commit: None,
+            latest_hash_sha256: hash,
+            is_outdated: Some(is_outdated),
+            upstream_url: Some("https://go.dev/dl/".to_string()),
+            upstream_tarball_url: tarball_url,
+            check_error: None,
+            source_backend: "golang-dl".to_string(),
+            hash_mismatch: None,
+            latest_md5: None,
+            // PKG_VERSION is a computed expression in golangX.Y Makefiles —
+            // never write it literally.  Version writes require the
+            // GO_VERSION_PATCH/RC decomposition, which is not yet modelled.
+            write_pkg_version: None,
+            write_pkg_real_version: None,
+            introduce_real_version: None,
+            phantom_version: false,
+            write_pkg_source_version: None,
+            write_pkg_src_version: None,
+            write_pkg_source_date: None,
+            write_pkg_git_short_commit: None,
+            write_pkg_md5sum: None,
+            format_mismatch: false,
+            is_newer: false,
+        })
     }
 
     fn unknown_info_with_url(&self, parsed: &ParsedMakefile, reason: &str, url: &str) -> UpstreamInfo {
@@ -6352,6 +6468,34 @@ mod tests {
         // (correct) hash must survive verbatim.  Verified independently:
         // codeload v1.107.0-pre SHA-256 d7985c8b..., top dir tailscale-1.107.0-pre/.
         assert!(out.contains("PKG_HASH:=d7985c8b2fdb86f1b34d3d72c3ce31b3fcf2fa9e11bef303e068ef1cc3eb5378"));
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_integration_golang_probe() {
+        use crate::makefile_parser::parse_makefile;
+        use std::path::Path;
+        let path = Path::new("/home/zag/OpenWrt/package/zagwrt/master/packages/lang/golang/golang1.27/Makefile");
+        if !path.exists() { return; }
+        let parsed = parse_makefile(path).unwrap().unwrap();
+        eprintln!("golang source_type={:?} version={:?} effective={:?} file={:?}",
+            parsed.source_type, parsed.pkg_version, parsed.effective_version(), parsed.source_file);
+        eprintln!("golang urls={:?} hash={:?}", parsed.source_urls, parsed.pkg_hash);
+        let cfg = crate::config::Config::load();
+        let checker = UpstreamChecker::new(cfg.github_token.as_deref(), 60, 1).unwrap();
+        let rule = PkgRule::default();
+        let info = checker.check(&parsed, &rule).await;
+        eprintln!("golang latest={:?} hash={:?} err={:?} outdated={:?} backend={}",
+            info.latest_version, info.latest_hash_sha256, info.check_error,
+            info.is_outdated, info.source_backend);
+        assert_eq!(info.latest_version.as_deref(), Some("1.27.5"));
+        assert_eq!(info.is_outdated, Some(true));
+        assert_eq!(
+            info.latest_hash_sha256.as_deref().map(|h| &h[..16]),
+            Some("72b8bac669666b1a"),
+        );
+        // PKG_VERSION is a computed expression — must never be written.
+        assert!(info.write_pkg_version.is_none());
     }
 
     #[tokio::test]
