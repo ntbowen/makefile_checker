@@ -7,6 +7,7 @@ use std::path::Path;
 use crate::config::OutputFormat;
 use crate::i18n::{Lang, BACKEND_DIRECTORY_LISTING, HDR_UPSTREAM_COMMIT, HDR_UPSTREAM_HASH, NOTE_LOCAL_PACKAGE, STATUS_NEWER, SUMMARY_NEWER_CNT, *};
 use crate::makefile_parser::ParsedMakefile;
+use crate::textwidth::{max_display_width, pad_end, pad_start};
 use crate::upstream::UpstreamInfo;
 
 // Translate source backend identifier to localized string
@@ -202,29 +203,35 @@ pub fn print_summary(results: &[CheckResult], lang: Lang) {
         outdated.len()
     );
 
-    // Find max tag width for alignment
-    let max_tag_width = outdated
-        .iter()
-        .map(|r| {
-            r.upstream
-                .latest_tag
-                .as_deref()
-                .map(|t| t.len())
-                .unwrap_or(0)
-        })
-        .max()
-        .unwrap_or(0)
-        .min(20);
+    let pkg_width = max_display_width(
+        outdated.iter().map(|r| r.parsed.folder_name.as_str()),
+        0,
+    );
+    let current_width = max_display_width(
+        outdated.iter().map(|r| r.upstream.current_version.as_str()),
+        0,
+    );
+    let latest_width = max_display_width(
+        outdated.iter().map(|r| r.upstream.latest_version.as_deref().unwrap_or("?")),
+        0,
+    );
+    let tag_width = max_display_width(
+        outdated.iter().filter_map(|r| r.upstream.latest_tag.as_deref()),
+        0,
+    );
 
     for r in &outdated {
         let info = &r.upstream;
         let current = &info.current_version;
         let latest = info.latest_version.as_deref().unwrap_or("?");
-        let tag = info
-            .latest_tag
-            .as_deref()
-            .map(|t| format!(" [tag: {:<20}]", t))
-            .unwrap_or_else(|| format!(" {:<26}", ""));
+        let tag = if tag_width == 0 {
+            String::new()
+        } else {
+            info.latest_tag
+                .as_deref()
+                .map(|t| format!(" [tag: {}]", pad_end(t, tag_width)))
+                .unwrap_or_else(|| " ".repeat(tag_width + 8))
+        };
         let commit = info
             .latest_commit
             .as_deref()
@@ -237,10 +244,10 @@ pub fn print_summary(results: &[CheckResult], lang: Lang) {
         };
 
         println!(
-            "  {:<32}  {:>12} → {:<16}{}{}{}",
-            r.parsed.folder_name.yellow().bold(),
-            current.red(),
-            latest.green().bold(),
+            "  {}  {} → {}{}{}{}",
+            pad_end(&r.parsed.folder_name, pkg_width).yellow().bold(),
+            pad_start(current, current_width).red(),
+            pad_end(latest, latest_width).green().bold(),
             tag.dimmed(),
             commit.dimmed(),
             hash_warn,

@@ -20,6 +20,8 @@ pub struct ParsedMakefile {
     /// PKG_SOURCE_URL_FILE - extra filename appended to PKG_SOURCE_URL
     pub source_url_file: Option<String>,
     pub pkg_hash: Option<String>,
+    /// PKG_MD5SUM for packages using MD5 instead of SHA256
+    pub pkg_md5sum: Option<String>,
     pub pkg_source_date: Option<String>,
     pub pkg_source_version: Option<String>,
     /// True when PKG_SOURCE_VERSION raw value contains $( or ${ — i.e. it is
@@ -251,6 +253,8 @@ pub fn parse_makefile(path: &Path) -> Result<Option<ParsedMakefile>> {
         .map(|v| expand_vars(v, &vars));
     let pkg_hash = vars.get("PKG_HASH")
         .map(|v| expand_vars(v, &vars));
+    let pkg_md5sum = vars.get("PKG_MD5SUM")
+        .map(|v| expand_vars(v, &vars));
     let pkg_source_date = vars.get("PKG_SOURCE_DATE")
         .map(|v| expand_vars(v, &vars));
     let pkg_source_version_raw = vars.get("PKG_SOURCE_VERSION").cloned();
@@ -478,6 +482,40 @@ pub fn parse_makefile(path: &Path) -> Result<Option<ParsedMakefile>> {
             }
         }
 
+        // 0e. Gitea/Forgejo bare repo URL used with PKG_SOURCE_PROTO:=git.
+        //     These URLs have no archive path component, so the archive detector
+        //     cannot classify them.  Restrict the generic fallback to git-proto
+        //     packages to avoid treating ordinary project URLs as git remotes.
+        let source_proto = vars.get("PKG_SOURCE_PROTO")
+            .map(|v| expand_vars(v, &vars))
+            .unwrap_or_default();
+        if source_proto == "git" {
+            for url in &source_urls {
+                if let Some(caps) = RE_GENERIC_BARE_GIT.captures(url) {
+                    let host = caps[1].to_string();
+                    if host == "github.com"
+                        || host == "codeload.github.com"
+                        || host.starts_with("gitlab.")
+                        || host == "bitbucket.org"
+                    {
+                        continue;
+                    }
+                    let owner = caps[2].to_string();
+                    let repo = caps[3].to_string();
+                    if let Some(ver) = &pkg_source_version {
+                        let tag_template = detect_tag_template_with_vars(ver, &pkg_version, &vars);
+                        return SourceType::Gitea { host, owner, repo, tag_template };
+                    }
+                    return SourceType::Gitea {
+                        host,
+                        owner,
+                        repo,
+                        tag_template: TagTemplate::WithV,
+                    };
+                }
+            }
+        }
+
         // 1. PyPI: PYPI_NAME variable (python-* packages often omit PKG_SOURCE_URL)
         if let Some(name) = vars.get("PYPI_NAME") {
             let name = expand_vars(name, &vars);
@@ -516,8 +554,16 @@ pub fn parse_makefile(path: &Path) -> Result<Option<ParsedMakefile>> {
                 return SourceType::Npm { package: npm_name };
             }
         }
-        // 6. Plain HTTP URL that matched no known forge/registry → CustomUrl
+        // 6. Plain HTTP URL that matched no known forge/registry.  A trailing-slash
+        // download directory plus PKG_SOURCE is a directory listing source: the
+        // exact archive extension in PKG_SOURCE is part of the artifact identity.
         if let Some(url) = source_urls.first() {
+            if url.ends_with('/') && source_file.is_some() {
+                return SourceType::DirectoryListing {
+                    base_url: url.clone(),
+                    pattern: String::new(),
+                };
+            }
             return SourceType::CustomUrl { url: url.clone() };
         }
         // 7. No PKG_SOURCE_URL at all → package is a local feed / script bundle
@@ -606,6 +652,20 @@ impl ParsedMakefile {
                 }
             }
         }
+        // PKG_SRC_VERSION: only independent upstream versions count here.
+        // Derived forms (sqlite numeric encoding, hyphenated dates) track
+        // pkg_version by construction, so pkg_version stays authoritative.
+        if let Some(src) = &self.pkg_src_version {
+            let src = src.trim();
+            if !src.is_empty() && !self.pkg_src_version_is_derived {
+                let transform = detect_src_version_transform(&self.pkg_version, src);
+                if transform == SrcVersionTransform::Independent
+                    && src.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)
+                {
+                    return src;
+                }
+            }
+        }
         &self.pkg_version
     }
 }
@@ -628,10 +688,6 @@ fn expand_vars_depth(input: &str, vars: &HashMap<String, String>, depth: usize) 
             break;
         }
         result = expanded;
-    }
-    // Remove trailing ? (codeload URL separator artefact)
-    if result.ends_with('?') {
-        result.pop();
     }
     result
 }
@@ -1020,7 +1076,7 @@ fn detect_source_type(
     url: &str,
     pkg_version: &str,
     pkg_name: &str,
-    _vars: &HashMap<String, String>,
+    vars: &HashMap<String, String>,
 ) -> SourceType {
     // codeload.github.com/<owner>/<repo>/tar.gz/<ref>
     if let Some(caps) = RE_CODELOAD.captures(url) {
@@ -1078,7 +1134,7 @@ fn detect_source_type(
         }
 
         // Direct tag reference: v<version>, <version>, or <prefix>-<version>
-        let tag_template = detect_tag_template(&ref_part, pkg_version);
+        let tag_template = detect_tag_template_with_vars(&ref_part, pkg_version, vars);
         return SourceType::GitHubRelease {
             owner,
             repo,
@@ -1091,7 +1147,7 @@ fn detect_source_type(
         let owner = caps[1].to_string();
         let repo = caps[2].to_string();
         let ref_part = caps[3].to_string();
-        let tag_template = detect_tag_template(&ref_part, pkg_version);
+        let tag_template = detect_tag_template_with_vars(&ref_part, pkg_version, vars);
         return SourceType::GitHubRelease {
             owner,
             repo,
@@ -1105,7 +1161,7 @@ fn detect_source_type(
         let owner = caps[2].to_string();
         let repo = caps[3].to_string();
         let ref_part = caps[4].to_string();
-        let tag_template = detect_tag_template(&ref_part, pkg_version);
+        let tag_template = detect_tag_template_with_vars(&ref_part, pkg_version, vars);
         return SourceType::GitLab { host, owner, repo, tag_template };
     }
 
@@ -1114,7 +1170,7 @@ fn detect_source_type(
         let owner = caps[1].to_string();
         let repo = caps[2].to_string();
         let ref_part = caps[3].to_string();
-        let tag_template = detect_tag_template(&ref_part, pkg_version);
+        let tag_template = detect_tag_template_with_vars(&ref_part, pkg_version, vars);
         return SourceType::BitBucket { owner, repo, tag_template };
     }
 
@@ -1137,7 +1193,7 @@ fn detect_source_type(
             let owner = caps[2].to_string();
             let repo = caps[3].to_string();
             let ref_part = caps[4].to_string();
-            let tag_template = detect_tag_template(&ref_part, pkg_version);
+            let tag_template = detect_tag_template_with_vars(&ref_part, pkg_version, vars);
             return SourceType::Gitea { host, owner, repo, tag_template };
         }
     }
@@ -1149,7 +1205,7 @@ fn detect_source_type(
         let owner = caps[1].to_string();
         let repo = caps[2].to_string();
         let tag_ref = caps[3].to_string();
-        let tag_template = detect_tag_template(&tag_ref, pkg_version);
+        let tag_template = detect_tag_template_with_vars(&tag_ref, pkg_version, vars);
         return SourceType::GitHubRelease { owner, repo, tag_template };
     }
 
@@ -1280,6 +1336,15 @@ fn detect_tag_template(ref_part: &str, pkg_version: &str) -> TagTemplate {
     if ref_part == format!("v{}", pkg_version) {
         return TagTemplate::WithV;
     }
+    // A literal checkout ref shaped like v<digits> is a v-prefixed tag even
+    // when PKG_VERSION is stale or manually decoupled from PKG_SOURCE_VERSION
+    // (for example rtl-sdr had PKG_VERSION=2.0.3 with ref v2.0.2).
+    let without_v = ref_part.trim_start_matches(['v', 'V']);
+    if without_v.len() < ref_part.len()
+        && without_v.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)
+    {
+        return TagTemplate::WithV;
+    }
     if ref_part == pkg_version {
         return TagTemplate::Plain;
     }
@@ -1358,6 +1423,51 @@ fn detect_tag_template(ref_part: &str, pkg_version: &str) -> TagTemplate {
     }
 }
 
+/// Detect a tag template using PKG_VERSION first, then other version-like Make variables.
+///
+/// Some packages intentionally use a secondary version variable in the archive ref
+/// (for example bogofilter uses PKG_VERSION2 while PKG_VERSION already tracks the
+/// newer upstream release).  In that case comparing only with PKG_VERSION falls back
+/// to Plain and loses the project-specific tag prefix.
+fn detect_tag_template_with_vars(
+    ref_part: &str,
+    pkg_version: &str,
+    vars: &HashMap<String, String>,
+) -> TagTemplate {
+    let direct = detect_tag_template(ref_part, pkg_version);
+    if !matches!(direct, TagTemplate::Plain) {
+        return direct;
+    }
+
+    let mut alternate_versions: Vec<String> = vars
+        .iter()
+        .filter(|(name, _)| name.contains("VERSION"))
+        .filter_map(|(_, raw)| {
+            let value = expand_vars(raw, vars).trim().to_string();
+            if value.is_empty()
+                || value.contains("$(")
+                || value == pkg_version
+                || value.len() < 3
+                || !value.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)
+            {
+                return None;
+            }
+            Some(value)
+        })
+        .collect();
+    alternate_versions.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    alternate_versions.dedup();
+
+    for version in alternate_versions {
+        let tmpl = detect_tag_template(ref_part, &version);
+        if matches!(tmpl, TagTemplate::Custom(_) | TagTemplate::WithV) {
+            return tmpl;
+        }
+    }
+
+    direct
+}
+
 // ──────────────────────────── compiled regexes ────────────────────────────
 
 use std::sync::LazyLock;
@@ -1392,10 +1502,10 @@ static RE_COMMIT_HASH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^[0-9a-f]{40}$").unwrap()
 });
 
-// gitlab.<host>/owner[/subgroups]/<repo>/-/archive/<ref>/
+// gitlab.<host>/owner[/subgroups]/<repo>/-/archive/<ref>[/file]
 // cap[1]=host, cap[2]=full owner path (may include subgroups), cap[3]=repo, cap[4]=ref
 static RE_GITLAB: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"https://(gitlab\.[^/]+)/(.+)/([^/]+)/-/archive/([^/]+)/").unwrap()
+    Regex::new(r"https://(gitlab\.[^/]+)/(.+)/([^/]+)/-/archive/([^/]+)").unwrap()
 });
 
 // gitlab.<host>/path/to/<repo>.git  (bare git clone URL, any gitlab instance)
@@ -1467,6 +1577,10 @@ static RE_CPAN_DIR: LazyLock<Regex> = LazyLock::new(|| {
 // github.com/<owner>/<repo>  — bare repo URL without or with .git suffix
 static RE_GITHUB_BARE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^https://github\.com/([^/]+)/([^/]+?)(?:\.git)?$").unwrap()
+});
+
+static RE_GENERIC_BARE_GIT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^https://([^/]+)/([^/]+)/([^/]+?)(?:\.git)?$").unwrap()
 });
 
 static RE_KERNELORG: LazyLock<Regex> = LazyLock::new(|| {
@@ -2570,4 +2684,8 @@ pub fn find_makefiles(search_paths: &[String], skip_patterns: &[String]) -> Vec<
     }
 
     results
+
+
+
+
 }

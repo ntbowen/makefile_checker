@@ -6,6 +6,7 @@ mod upstream;
 mod reporter;
 mod snapshot;
 mod interactive;
+mod textwidth;
 
 use anyhow::Result;
 use colored::Colorize;

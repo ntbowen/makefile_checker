@@ -106,8 +106,17 @@ fn try_replace_var(
         return None;
     }
 
+    // Preserve a trailing inline comment (e.g.
+    // `PKG_GIT_SHORT_COMMIT:=88096ef # SHA1 used within the docker executables`).
+    // In Make syntax ` #` always starts a comment, so it is never part of the
+    // value itself.
+    let comment_suffix = current_value
+        .find(" #")
+        .map(|pos| &current_value[pos..])
+        .unwrap_or("");
+
     changed.push(var_name.to_string());
-    Some(format!("{}{}{}{}{}", indent, var_name, op, spaces, new_value))
+    Some(format!("{}{}{}{}{}{}", indent, var_name, op, spaces, new_value, comment_suffix))
 }
 
 #[cfg(test)]
