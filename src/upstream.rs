@@ -45,12 +45,32 @@ pub struct UpstreamInfo {
 
     /// Value to write into PKG_VERSION (plain semver/date, no hash suffix)
     pub write_pkg_version: Option<String>,
+    /// New PKG_REAL_VERSION when the Makefile already uses the
+    /// REAL_VERSION/apk-safe split pattern — the raw upstream version is
+    /// written there and PKG_VERSION auto-tracks through its subst chain.
+    pub write_pkg_real_version: Option<String>,
+    /// True when the current PKG_VERSION's artifact does not exist upstream
+    /// at all (download URL 404s) while the version is newer than anything
+    /// upstream offers — a phantom version that can never download.  This
+    /// means the Makefile is broken, not "locally newer".
+    pub phantom_version: bool,
+    /// Structural transformation: upstream version is invalid for apk
+    /// (contains a hyphen) and the Makefile does not yet use the split
+    /// pattern.  Carries (real_version, subst_chain); the updater inserts
+    /// PKG_REAL_VERSION, rewrites PKG_VERSION into the derived form and
+    /// repoints upstream-facing references.
+    pub introduce_real_version: Option<(String, String)>,
     /// Value to write into PKG_SOURCE_VERSION (full commit SHA)
     pub write_pkg_source_version: Option<String>,
+    /// Value to write into PKG_SRC_VERSION (derived upstream-facing version,
+    /// e.g. sqlite numeric encoding or hyphenated date)
+    pub write_pkg_src_version: Option<String>,
     /// Value to write into PKG_SOURCE_DATE (YYYY-MM-DD)
     pub write_pkg_source_date: Option<String>,
     /// Value to write into PKG_GIT_SHORT_COMMIT (short commit hash for git-based packages)
     pub write_pkg_git_short_commit: Option<String>,
+    /// Value to write into PKG_MD5SUM (MD5 hash for packages using MD5)
+    pub write_pkg_md5sum: Option<String>,
 
     /// Version format mismatch: current and latest use incompatible versioning
     /// schemes (e.g. semver vs calendar date, or commit hash vs semver).
@@ -1406,7 +1426,48 @@ impl UpstreamChecker {
             .error_for_status().context("directory listing HTTP error")?
             .text().await.context("read directory listing HTML")?;
 
-        // Pattern: {name}-{version}.tar.{ext}
+        if let Some(selected) = select_directory_listing_artifact(&resp, base_url, parsed) {
+            let version = selected.version.clone();
+            let is_outdated = compare_versions(parsed.effective_version(), &version);
+            return Ok(UpstreamInfo {
+                pkg_name: parsed.pkg_name.clone(),
+                current_version: parsed.pkg_version.clone(),
+                latest_version: Some(version.clone()),
+                latest_tag: Some(version.clone()),
+                latest_commit: None,
+                upstream_commit: None,
+                latest_hash_sha256: None,
+                is_outdated: Some(is_outdated),
+                upstream_url: Some(base_url.to_string()),
+                upstream_tarball_url: Some(selected.url),
+                check_error: None,
+                source_backend: "directory-listing".to_string(),
+                hash_mismatch: None,
+                latest_md5: None,
+                write_pkg_version: Some(version),
+                write_pkg_real_version: None,
+                introduce_real_version: None,
+                phantom_version: false,
+                write_pkg_source_version: None,
+                write_pkg_src_version: None,
+                write_pkg_source_date: None,
+                write_pkg_git_short_commit: None,
+                write_pkg_md5sum: None,
+                format_mismatch: false,
+                is_newer: false,
+            });
+        }
+
+        if parsed.source_file.is_some() {
+            return Err(anyhow::anyhow!(
+                "no directory-listing artifact matching exact PKG_SOURCE shape for {}",
+                pkg_name,
+            ));
+        }
+
+        // Legacy fallback for packages without PKG_SOURCE.  In that case there
+        // is no declared artifact identity to preserve, so keep the old broad
+        // version scan but still treat it as a best-effort directory listing.
         let re = regex::Regex::new(&format!(
             r"{}-([0-9]+\.[0-9]+(?:\.[0-9]+)?)\.tar\.",
             regex::escape(pkg_name)
@@ -2057,6 +2118,21 @@ impl UpstreamChecker {
                             info.write_pkg_source_version = None;
                             info.write_pkg_source_date = None;
                             info.write_pkg_git_short_commit = None;
+                            // Phantom version probe: a version newer than
+                            // everything upstream offers is legitimate when it
+                            // genuinely exists (maintainer pulled a snapshot,
+                            // upstream not yet released).  But when the
+                            // declared artifact URL itself is dead, the
+                            // version does not exist anywhere — the Makefile
+                            // is broken (typically a past bogus metadata
+                            // write), and that must be surfaced loudly.
+                            if let Some(url) = current_artifact_url(parsed) {
+                                if let Some(exists) = self.probe_artifact_exists(&url).await {
+                                    if !exists {
+                                        info.phantom_version = true;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -2064,6 +2140,39 @@ impl UpstreamChecker {
             }
             err => err,
         }
+    }
+
+    /// Probe whether a concrete artifact URL exists upstream.
+    /// Returns Some(true/false) on a definitive HTTP answer, None when the
+    /// result is inconclusive (network error, timeout) — an inconclusive
+    /// probe must never accuse a version of being phantom.
+    async fn probe_artifact_exists(&self, url: &str) -> Option<bool> {
+        // HEAD first; some servers refuse it, fall back to a GET and only
+        // inspect the status line.
+        for attempt in [reqwest::Method::HEAD, reqwest::Method::GET] {
+            let resp = self.plain_client
+                .request(attempt.clone(), url)
+                .send()
+                .await;
+            match resp {
+                Ok(r) => {
+                    let status = r.status();
+                    if status == reqwest::StatusCode::NOT_FOUND
+                        || status == reqwest::StatusCode::GONE
+                    {
+                        return Some(false);
+                    }
+                    if status == reqwest::StatusCode::METHOD_NOT_ALLOWED
+                        && attempt == reqwest::Method::HEAD
+                    {
+                        continue; // retry with GET
+                    }
+                    return Some(status.is_success() || status.is_redirection());
+                }
+                Err(_) => return None,
+            }
+        }
+        None
     }
 
     /// Post-process a finished UpstreamInfo: detect version format mismatch
@@ -2441,16 +2550,32 @@ impl UpstreamChecker {
                 source_backend: "github-release".to_string(),
                 hash_mismatch: None,
                 write_pkg_version: effective_pkg_ver,
+                write_pkg_real_version: None,
+                introduce_real_version: None,
+                phantom_version: false,
                 write_pkg_source_version: effective_src_ver,
+                write_pkg_src_version: None,
                 write_pkg_source_date: None,
             write_pkg_git_short_commit: None,
+                latest_md5: None,
+                write_pkg_md5sum: None,
                 format_mismatch: false,
                 is_newer: false,
             });
         }
 
-        // Fallback to tags
-        self.check_github_tags_as_releases(parsed, owner, repo, tag_template, &upstream_url).await
+        if !allow_codeload_tag_fallback(uses_release_assets) {
+            return Err(anyhow::anyhow!(
+                "no uploaded GitHub release asset matching PKG_SOURCE; refusing codeload fallback"
+            ));
+        }
+
+        // Fallback to tags only for codeload/archive consumers.  They consume
+        // git tags directly, so a missing GitHub Release object is harmless.
+        debug_assert!(allow_codeload_tag_fallback(uses_release_assets));
+        self.check_github_tags_as_releases(
+            parsed, owner, repo, tag_template, &upstream_url, include_prerelease,
+        ).await
     }
 
     async fn check_github_tags_as_releases(
@@ -2851,77 +2976,109 @@ impl UpstreamChecker {
         owner: &str,
         repo: &str,
         tag_template: &TagTemplate,
+        include_prerelease: bool,
     ) -> Result<UpstreamInfo> {
         let project_path = format!("{}/{}", owner, repo);
         let encoded = urlencoding::encode(&project_path);
         let api_url = format!("https://{}/api/v4/projects/{}/repository/tags", host, encoded);
         let upstream_url = format!("https://{}/{}/{}", host, owner, repo);
 
-        let tags: Vec<GitLabTag> = self
+        // Prefer curated GitLab releases over the raw tag list.  Release tags are
+        // the upstream project's intended version stream; raw tags often contain
+        // historical branch markers or snapshots with misleading numeric suffixes.
+        let releases_url = format!("https://{}/api/v4/projects/{}/releases", host, encoded);
+        let mut tags: Vec<GitLabTag> = Vec::new();
+        if let Ok(resp) = self
             .plain_client
-            .get(&api_url)
-            .query(&[("per_page", "30"), ("order_by", "version"), ("sort", "desc")])
-            .send().await.context("fetch gitlab tags")?
-            .error_for_status().context("gitlab tags HTTP error")?
-            .json().await.context("parse gitlab tags JSON")?;
-
-        let mut stable: Vec<&GitLabTag> = tags
-            .iter()
-            .filter(|t| !is_prerelease_tag(&t.name))
-            .collect();
-        // Sort by semver descending (handles GitLab instances that ignore order_by=version)
-        stable.sort_by(|a, b| {
-            let va = extract_version_from_tag(&a.name, tag_template);
-            let vb = extract_version_from_tag(&b.name, tag_template);
-            version_cmp(&vb, &va)
-        });
-
-        // Additional filter: drop tags whose extracted version has a wildly different
-        // major version from current (e.g. RELEASE-0_10_x when current is 1.26.x).
-        // We compare the first numeric component.
-        let current_major: u64 = parsed.effective_version()
-            .split(|c: char| !c.is_ascii_digit())
-            .find_map(|p| p.parse().ok())
-            .unwrap_or(0);
-        if current_major > 0 {
-            stable.retain(|t| {
-                let v = extract_version_from_tag(&t.name, tag_template);
-                let tag_major: u64 = v.split(|c: char| !c.is_ascii_digit())
-                    .find_map(|p| p.parse().ok())
-                    .unwrap_or(u64::MAX);
-                // Allow same major or adjacent major (±1 for major bumps)
-                tag_major != 0 && tag_major >= current_major.saturating_sub(1)
-            });
+            .get(&releases_url)
+            .query(&[("per_page", "30")])
+            .send().await
+        {
+            if resp.status().is_success() {
+                if let Ok(releases) = resp.json::<Vec<GitLabRelease>>().await {
+                    tags = releases
+                        .into_iter()
+                        .map(|r| GitLabTag {
+                            name: r.tag_name,
+                            commit: r.commit.unwrap_or_else(|| GitLabCommit { id: String::new() }),
+                        })
+                        .collect();
+                }
+            }
         }
 
-        if let Some(tag) = stable.first() {
-            let version = extract_version_from_tag(&tag.name, tag_template);
-            let is_outdated = compare_versions(parsed.effective_version(), &version);
+        // Fall back to tags for projects that do not create GitLab release objects.
+        // Use update order rather than GitLab's version ordering: the latter treats
+        // arbitrary text tags as sortable versions and can push real releases beyond
+        // the first page.  Candidate versions are sorted locally below in any case.
+        if tags.is_empty() {
+            tags = self
+                .plain_client
+                .get(&api_url)
+                .query(&[("per_page", "30"), ("order_by", "updated"), ("sort", "desc")])
+                .send().await.context("fetch gitlab tags")?
+                .error_for_status().context("gitlab tags HTTP error")?
+                .json().await.context("parse gitlab tags JSON")?;
+        }
+
+        if let Some((tag, version)) = select_gitlab_tag(
+            &tags,
+            tag_template,
+            parsed.effective_version(),
+            include_prerelease,
+        ) {
+            let (write_ver, write_src_ver) = tag_write_fields(&tag.name, &version, tag_template);
+            let is_outdated = compare_versions(parsed.effective_version(), &write_ver);
             let commit_short = tag.commit.id[..tag.commit.id.len().min(8)].to_string();
+            let has_src_ver = parsed.pkg_source_version.is_some();
+            let src_ver_is_derived = parsed.pkg_source_version_is_derived;
+            let (effective_pkg_ver, effective_src_ver) = if has_src_ver && !src_ver_is_derived {
+                let sv = write_src_ver.or(Some(tag.name.clone()));
+                (None, sv)
+            } else {
+                (Some(write_ver.clone()), write_src_ver)
+            };
+            let archive_version = gitlab_current_archive_version(parsed, tag_template)
+                .unwrap_or_else(|| parsed.pkg_version.clone());
+            let upstream_tarball_url = Some(gitlab_archive_tarball_url(
+                host,
+                owner,
+                repo,
+                &tag.name,
+                parsed.source_file.as_deref(),
+                &archive_version,
+                &write_ver,
+            ));
             return Ok(UpstreamInfo {
                 pkg_name: parsed.pkg_name.clone(),
                 current_version: parsed.effective_version().to_string(),
-                latest_version: Some(version),
+                latest_version: Some(write_ver),
                 latest_tag: Some(tag.name.clone()),
                 latest_commit: Some(commit_short),
                 upstream_commit: None,
                 latest_hash_sha256: None,
                 is_outdated: Some(is_outdated),
                 upstream_url: Some(upstream_url),
-                upstream_tarball_url: None,
+                upstream_tarball_url,
                 check_error: None,
                 source_backend: format!("gitlab({})", host),
                 hash_mismatch: None,
-                write_pkg_version: None,
-                write_pkg_source_version: None,
+                write_pkg_version: effective_pkg_ver,
+                write_pkg_real_version: None,
+                introduce_real_version: None,
+                phantom_version: false,
+                write_pkg_source_version: effective_src_ver,
+                write_pkg_src_version: None,
                 write_pkg_source_date: None,
             write_pkg_git_short_commit: None,
+                latest_md5: None,
+                write_pkg_md5sum: None,
                 format_mismatch: false,
                 is_newer: false,
             });
         }
 
-        Ok(self.unknown_info_with_url(parsed, "no stable gitlab tags", &upstream_url))
+        Ok(self.unknown_info_with_url(parsed, "no usable gitlab tags", &upstream_url))
     }
 
     // ─────────────────────────── SourceForge ──────────────────────────────
@@ -3296,31 +3453,62 @@ impl UpstreamChecker {
             .error_for_status().context("gitea tags HTTP error")?
             .json().await.context("parse gitea tags JSON")?;
 
-        let stable: Vec<&GiteaTag> = tags.iter()
-            .filter(|t| !is_prerelease_tag(&t.name))
+        let mut candidates: Vec<(&GiteaTag, String)> = tags.iter()
+            .filter(|t| include_prerelease || !is_prerelease_tag(&t.name))
+            .map(|t| (t, extract_version_from_tag(&t.name, tag_template)))
+            .filter(|(_, version)| {
+                version.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)
+                    && !versions_format_incompatible(parsed.effective_version(), version)
+            })
             .collect();
+        candidates.sort_by(|a, b| version_cmp(&b.1, &a.1));
 
-        if let Some(tag) = stable.first() {
-            let version = extract_version_from_tag(&tag.name, tag_template);
-            let is_outdated = compare_versions(parsed.effective_version(), &version);
+        if let Some((tag, version)) = candidates.into_iter().next() {
+            let (write_ver, write_src_ver) = tag_write_fields(&tag.name, &version, tag_template);
+            let is_outdated = compare_versions(parsed.effective_version(), &write_ver);
+            let has_src_ver = parsed.pkg_source_version.is_some();
+            let src_ver_is_derived = parsed.pkg_source_version_is_derived;
+            let (effective_pkg_ver, effective_src_ver) = if has_src_ver && !src_ver_is_derived {
+                (None, write_src_ver.or(Some(tag.name.clone())))
+            } else {
+                (Some(write_ver.clone()), write_src_ver)
+            };
+            let is_git_proto = parsed.raw_vars.get("PKG_SOURCE_PROTO")
+                .map(|v| crate::makefile_parser::expand_vars(v, &parsed.raw_vars) == "git")
+                .unwrap_or(false);
+            // Gitea's autogenerated archive is only usable for packages that
+            // already download archives.  PKG_SOURCE_PROTO=git packages need
+            // OpenWrt's reproducible git-mirror tarball instead; its hash is
+            // deliberately different from the forge-generated archive.
+            let upstream_tarball_url = if is_git_proto {
+                None
+            } else {
+                Some(format!("https://{}/{}/{}/archive/{}.tar.gz", host, owner, repo, tag.name))
+            };
             return Ok(UpstreamInfo {
                 pkg_name: parsed.pkg_name.clone(),
                 current_version: parsed.effective_version().to_string(),
-                latest_version: Some(version),
+                latest_version: Some(write_ver),
                 latest_tag: Some(tag.name.clone()),
                 latest_commit: None,
                 upstream_commit: None,
                 latest_hash_sha256: None,
                 is_outdated: Some(is_outdated),
                 upstream_url: Some(upstream_url),
-                upstream_tarball_url: None,
+                upstream_tarball_url,
                 check_error: None,
                 source_backend: format!("gitea({})", host),
                 hash_mismatch: None,
-                write_pkg_version: None,
-                write_pkg_source_version: None,
+                write_pkg_version: effective_pkg_ver,
+                write_pkg_real_version: None,
+                introduce_real_version: None,
+                phantom_version: false,
+                write_pkg_source_version: effective_src_ver,
+                write_pkg_src_version: None,
                 write_pkg_source_date: None,
             write_pkg_git_short_commit: None,
+                latest_md5: None,
+                write_pkg_md5sum: None,
                 format_mismatch: false,
                 is_newer: false,
             });
@@ -5511,7 +5699,1059 @@ mod tests {
             }
             other => panic!("expected GitHubRelease, got {:?}", other),
         }
-        assert_eq!(parsed.effective_version(), "6.12.20.2.0.0");
+        assert_eq!(parsed.effective_version().to_string(), "6.12.20.2.0.0");
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_integration_github_release_asset_urls_for_luv_smcroute_syncthing_protobuf() {
+        use crate::makefile_parser::parse_makefile;
+        use std::path::Path;
+        let cfg = crate::config::Config::load();
+        let checker = UpstreamChecker::new(cfg.github_token.as_deref(), 30, 0).unwrap();
+        let rule = PkgRule { include_prerelease: true, ..PkgRule::default() };
+        let cases = [
+            (
+                "/home/zag/OpenWrt/package/zagwrt/master/packages/lang/lua/luv/Makefile",
+                "luv-",
+            ),
+            (
+                "/home/zag/OpenWrt/package/zagwrt/master/packages/net/smcroute/Makefile",
+                "smcroute-",
+            ),
+            (
+                "/home/zag/OpenWrt/package/zagwrt/master/packages/utils/syncthing/Makefile",
+                "syncthing-source-",
+            ),
+            (
+                "/home/zag/OpenWrt/package/zagwrt/master/packages/libs/protobuf/protobuf-compat/Makefile",
+                "protobuf-",
+            ),
+        ];
+        for (path, expected_fname_prefix) in cases {
+            let path = Path::new(path);
+            if !path.exists() { continue; }
+            let parsed = parse_makefile(path).unwrap().unwrap();
+            let info = checker.check(&parsed, &rule).await;
+            eprintln!("{} latest={:?} tag={:?} tarball={:?} err={:?}",
+                parsed.pkg_name, info.latest_version, info.latest_tag,
+                info.upstream_tarball_url, info.check_error);
+            let tarball = info.upstream_tarball_url.as_deref().unwrap_or("");
+            assert!(tarball.contains("/releases/download/"), "{} did not use a release asset", parsed.pkg_name);
+            let fname = tarball.rsplit('/').next().unwrap_or("");
+            assert!(fname.starts_with(expected_fname_prefix),
+                "{} asset {} does not start with {}", parsed.pkg_name, fname, expected_fname_prefix);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_integration_protobuf_renamed_release_asset_hash() {
+        use crate::makefile_parser::parse_makefile;
+        use std::path::Path;
+        let path = Path::new("/home/zag/OpenWrt/package/zagwrt/master/packages/libs/protobuf/protobuf-compat/Makefile");
+        if !path.exists() { return; }
+        let parsed = parse_makefile(path).unwrap().unwrap();
+        let cfg = crate::config::Config::load();
+        let checker = UpstreamChecker::new(cfg.github_token.as_deref(), 30, 0).unwrap();
+        let rule = PkgRule { include_prerelease: true, ..PkgRule::default() };
+        let info = checker.check(&parsed, &rule).await;
+        let url = info.upstream_tarball_url.as_deref().expect("protobuf release asset");
+        assert!(url.ends_with("/protobuf-38.0-rc1.tar.gz"), "unexpected asset: {}", url);
+        let hash = checker.download_and_hash(url, "protobuf-38.0-rc1.tar.gz", None).await.unwrap();
+        assert_eq!(hash, "fdd3cf66ac868b82c354c3390653b55b07a220fdf8d4cbde0f902b25a94e7616");
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_integration_intel_media_driver_skips_build_number_tags() {
+        use crate::makefile_parser::parse_makefile;
+        use std::path::Path;
+        let path = Path::new("/home/zag/OpenWrt/package/zagwrt/master/video/libs/intel-media-driver/Makefile");
+        if !path.exists() { return; }
+        let parsed = parse_makefile(path).unwrap().unwrap();
+        eprintln!("intel-media-driver source_type={:?}", parsed.source_type);
+        let cfg = crate::config::Config::load();
+        let checker = UpstreamChecker::new(cfg.github_token.as_deref(), 30, 0).unwrap();
+        let rule = PkgRule { include_prerelease: true, ..PkgRule::default() };
+        let info = checker.check(&parsed, &rule).await;
+        eprintln!("intel-media-driver latest={:?} tag={:?} write_ver={:?} tarball={:?} err={:?} backend={}",
+            info.latest_version, info.latest_tag, info.write_pkg_version,
+            info.upstream_tarball_url, info.check_error, info.source_backend);
+        assert_eq!(info.latest_version.as_deref(), Some("26.4.5"));
+        assert_eq!(info.latest_tag.as_deref(), Some("intel-media-26.4.5"));
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_integration_nghttp2_release_asset_url_and_hash() {
+        use crate::makefile_parser::parse_makefile;
+        use std::path::Path;
+        let path = Path::new("/home/zag/OpenWrt/package/zagwrt/master/packages/libs/nghttp2/Makefile");
+        if !path.exists() { return; }
+        let parsed = parse_makefile(path).unwrap().unwrap();
+        eprintln!("nghttp2 source_type={:?} urls={:?} file={:?}", parsed.source_type, parsed.source_urls, parsed.source_file);
+        let cfg = crate::config::Config::load();
+        let checker = UpstreamChecker::new(cfg.github_token.as_deref(), 30, 2).unwrap();
+        let rule = PkgRule { include_prerelease: true, ..PkgRule::default() };
+        let info = checker.check(&parsed, &rule).await;
+        eprintln!("nghttp2 latest={:?} tag={:?} tarball={:?} hash={:?} err={:?}",
+            info.latest_version, info.latest_tag, info.upstream_tarball_url,
+            info.latest_hash_sha256, info.check_error);
+        assert_eq!(info.latest_version.as_deref(), Some("1.72.0"));
+        assert_eq!(
+            info.upstream_tarball_url.as_deref(),
+            Some("https://github.com/nghttp2/nghttp2/releases/download/v1.72.0/nghttp2-1.72.0.tar.xz"),
+        );
+        assert_eq!(
+            info.latest_hash_sha256.as_deref(),
+            Some("19c0d906518f5bdd83d15a682380c5feada51af719ba80060d0d8b770ee7ef6e"),
+        );
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_integration_curl_release_asset_url_and_hash() {
+        use crate::makefile_parser::parse_makefile;
+        use std::path::Path;
+        let path = Path::new("/home/zag/OpenWrt/package/zagwrt/master/packages/net/curl/Makefile");
+        if !path.exists() { return; }
+        let parsed = parse_makefile(path).unwrap().unwrap();
+        eprintln!("curl source_type={:?} urls={:?} file={:?}", parsed.source_type, parsed.source_urls, parsed.source_file);
+        let cfg = crate::config::Config::load();
+        let checker = UpstreamChecker::new(cfg.github_token.as_deref(), 30, 1).unwrap();
+        let rule = PkgRule { include_prerelease: true, ..PkgRule::default() };
+        let info = checker.check(&parsed, &rule).await;
+        eprintln!("curl latest={:?} tag={:?} tarball={:?} hash={:?} err={:?}",
+            info.latest_version, info.latest_tag, info.upstream_tarball_url,
+            info.latest_hash_sha256, info.check_error);
+        assert_eq!(info.latest_version.as_deref(), Some("8.24.0"));
+        assert_eq!(info.latest_tag.as_deref(), Some("curl-8_24_0"));
+        assert_eq!(
+            info.upstream_tarball_url.as_deref(),
+            Some("https://github.com/curl/curl/releases/download/curl-8_24_0/curl-8.24.0.tar.xz"),
+        );
+        assert_eq!(
+            info.latest_hash_sha256.as_deref(),
+            Some("fc2186817a3966cc99567da5d7284bcd5ed0538d654a634f666ebeeeebe4b174"),
+        );
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_integration_xz_release_asset_url_and_hash() {
+        use crate::makefile_parser::parse_makefile;
+        use std::path::Path;
+        let path = Path::new("/home/zag/OpenWrt/package/zagwrt/master/packages/utils/xz/Makefile");
+        if !path.exists() { return; }
+        let mut parsed = parse_makefile(path).unwrap().unwrap();
+        // This test validates upstream asset selection, not the separate
+        // current-PKG_HASH verification download path.
+        parsed.pkg_hash = None;
+        eprintln!("xz source_type={:?} urls={:?} file={:?}", parsed.source_type, parsed.source_urls, parsed.source_file);
+        let cfg = crate::config::Config::load();
+        let checker = UpstreamChecker::new(cfg.github_token.as_deref(), 30, 1).unwrap();
+        let rule = PkgRule { include_prerelease: true, ..PkgRule::default() };
+        let info = checker.check(&parsed, &rule).await;
+        eprintln!("xz latest={:?} tag={:?} tarball={:?} hash={:?} err={:?}",
+            info.latest_version, info.latest_tag, info.upstream_tarball_url,
+            info.latest_hash_sha256, info.check_error);
+        assert_eq!(info.latest_version.as_deref(), Some("5.8.5"));
+        assert_eq!(info.latest_tag.as_deref(), Some("v5.8.5"));
+        assert_eq!(
+            info.upstream_tarball_url.as_deref(),
+            Some("https://github.com/tukaani-project/xz/releases/download/v5.8.5/xz-5.8.5.tar.bz2"),
+        );
+        assert_eq!(
+            info.latest_hash_sha256.as_deref(),
+            Some("68510a9bfaf7ab6b76d2020dcbe1500d8d242b2f5fcb1402e18d31e3b8b58273"),
+        );
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_integration_zstd_release_asset_url_and_hash() {
+        use crate::makefile_parser::parse_makefile;
+        use std::path::Path;
+        let path = Path::new("/home/zag/OpenWrt/package/zagwrt/master/packages/utils/zstd/Makefile");
+        if !path.exists() { return; }
+        let mut parsed = parse_makefile(path).unwrap().unwrap();
+        // This test validates upstream asset selection, not the separate
+        // current-PKG_HASH verification download path.
+        parsed.pkg_hash = None;
+        eprintln!("zstd source_type={:?} urls={:?} file={:?}", parsed.source_type, parsed.source_urls, parsed.source_file);
+        let cfg = crate::config::Config::load();
+        let checker = UpstreamChecker::new(cfg.github_token.as_deref(), 30, 1).unwrap();
+        let rule = PkgRule { include_prerelease: true, ..PkgRule::default() };
+        let info = checker.check(&parsed, &rule).await;
+        eprintln!("zstd latest={:?} tag={:?} tarball={:?} hash={:?} err={:?}",
+            info.latest_version, info.latest_tag, info.upstream_tarball_url,
+            info.latest_hash_sha256, info.check_error);
+        assert_eq!(info.latest_version.as_deref(), Some("1.6.0"));
+        assert_eq!(info.latest_tag.as_deref(), Some("v1.6.0"));
+        assert_eq!(
+            info.upstream_tarball_url.as_deref(),
+            Some("https://github.com/meta/zstd/releases/download/v1.6.0/zstd-1.6.0.tar.gz"),
+        );
+        assert_eq!(
+            info.latest_hash_sha256.as_deref(),
+            Some("2ba599ae2a257976278e7e71e998433a387bfd18aa7b78678229fd5d84f5e9b8"),
+        );
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_integration_expat_release_asset_url_and_hash() {
+        use crate::makefile_parser::parse_makefile;
+        use std::path::Path;
+        let path = Path::new("/home/zag/OpenWrt/package/zagwrt/master/packages/libs/expat/Makefile");
+        if !path.exists() { return; }
+        let mut parsed = parse_makefile(path).unwrap().unwrap();
+        // This test validates upstream asset selection, not the separate
+        // current-PKG_HASH verification download path.
+        parsed.pkg_hash = None;
+        eprintln!("expat source_type={:?} urls={:?} file={:?}", parsed.source_type, parsed.source_urls, parsed.source_file);
+        let cfg = crate::config::Config::load();
+        let checker = UpstreamChecker::new(cfg.github_token.as_deref(), 30, 1).unwrap();
+        let rule = PkgRule { include_prerelease: true, ..PkgRule::default() };
+        let info = checker.check(&parsed, &rule).await;
+        eprintln!("expat latest={:?} tag={:?} tarball={:?} hash={:?} err={:?}",
+            info.latest_version, info.latest_tag, info.upstream_tarball_url,
+            info.latest_hash_sha256, info.check_error);
+        assert_eq!(info.latest_version.as_deref(), Some("2.11.0"));
+        assert_eq!(info.latest_tag.as_deref(), Some("R_2_11_0"));
+        assert_eq!(
+            info.upstream_tarball_url.as_deref(),
+            Some("https://github.com/libexpat/libexpat/releases/download/R_2_11_0/expat-2.11.0.tar.gz"),
+        );
+        assert_eq!(
+            info.latest_hash_sha256.as_deref(),
+            Some("b3e3fcbb629e4d357a9cc0af5b146b85959bcf1cefe87e529d2c0a9234be737f"),
+        );
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_integration_libffi_release_asset_url_and_hash() {
+        use crate::makefile_parser::parse_makefile;
+        use std::path::Path;
+        let path = Path::new("/home/zag/OpenWrt/package/zagwrt/master/packages/libs/libffi/Makefile");
+        if !path.exists() { return; }
+        let mut parsed = parse_makefile(path).unwrap().unwrap();
+        // This test validates upstream asset selection, not the separate
+        // current-PKG_HASH verification download path.
+        parsed.pkg_hash = None;
+        eprintln!("libffi source_type={:?} urls={:?} file={:?}", parsed.source_type, parsed.source_urls, parsed.source_file);
+        let cfg = crate::config::Config::load();
+        let checker = UpstreamChecker::new(cfg.github_token.as_deref(), 30, 1).unwrap();
+        let rule = PkgRule { include_prerelease: true, ..PkgRule::default() };
+        let info = checker.check(&parsed, &rule).await;
+        eprintln!("libffi latest={:?} tag={:?} tarball={:?} hash={:?} err={:?}",
+            info.latest_version, info.latest_tag, info.upstream_tarball_url,
+            info.latest_hash_sha256, info.check_error);
+        assert_eq!(info.latest_version.as_deref(), Some("3.8.3"));
+        assert_eq!(info.latest_tag.as_deref(), Some("v3.8.3"));
+        assert_eq!(
+            info.upstream_tarball_url.as_deref(),
+            Some("https://github.com/libffi/libffi/releases/download/v3.8.3/libffi-3.8.3.tar.gz"),
+        );
+        assert_eq!(
+            info.latest_hash_sha256.as_deref(),
+            Some("ec4eced49619165c5a18a66b00a0a501250e74eb1b0e7b6547c8beabf95a98e2"),
+        );
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_integration_parted_directory_source_hash() {
+        use crate::makefile_parser::parse_makefile;
+        use std::path::Path;
+        let path = Path::new("/home/zag/OpenWrt/package/zagwrt/master/packages/utils/parted/Makefile");
+        if !path.exists() { return; }
+        let mut parsed = parse_makefile(path).unwrap().unwrap();
+        // Validate upstream artifact resolution, not the separate current-hash
+        // verification download path.
+        parsed.pkg_hash = None;
+        eprintln!("parted source_type={:?} urls={:?} file={:?}", parsed.source_type, parsed.source_urls, parsed.source_file);
+        let cfg = crate::config::Config::load();
+        let checker = UpstreamChecker::new(cfg.github_token.as_deref(), 30, 1).unwrap();
+        let rule = PkgRule { include_prerelease: true, ..PkgRule::default() };
+        let info = checker.check(&parsed, &rule).await;
+        eprintln!("parted latest={:?} tag={:?} tarball={:?} hash={:?} err={:?} backend={}",
+            info.latest_version, info.latest_tag, info.upstream_tarball_url,
+            info.latest_hash_sha256, info.check_error, info.source_backend);
+        assert_eq!(info.latest_version.as_deref(), Some("3.8"));
+        assert_eq!(
+            info.upstream_tarball_url.as_deref(),
+            Some("https://ftp.gnu.org/gnu/parted/parted-3.8.tar.xz"),
+        );
+        let hash = checker.download_and_hash_openwrt(
+            &parsed,
+            info.write_pkg_version.as_deref().unwrap_or("3.8"),
+            info.latest_tag.as_deref(),
+            cfg.dl_path.as_deref(),
+        ).await.expect("parted exact source hash");
+        eprintln!("parted openwrt hash={}", hash);
+        assert_eq!(hash, "a2b7811f47b0ddb1f7b1d0aa456f7c1270da70708ce231c2fe054c7199eafa63");
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_integration_libseccomp_release_asset_url_and_hash() {
+        use crate::makefile_parser::parse_makefile;
+        use std::path::Path;
+        let path = Path::new("/home/zag/OpenWrt/package/zagwrt/master/packages/libs/libseccomp/Makefile");
+        if !path.exists() { return; }
+        let mut parsed = parse_makefile(path).unwrap().unwrap();
+        // This test validates upstream asset selection, not the separate
+        // current-PKG_HASH verification download path.
+        parsed.pkg_hash = None;
+        eprintln!("libseccomp source_type={:?} urls={:?} file={:?}", parsed.source_type, parsed.source_urls, parsed.source_file);
+        let cfg = crate::config::Config::load();
+        let checker = UpstreamChecker::new(cfg.github_token.as_deref(), 30, 1).unwrap();
+        let rule = PkgRule { include_prerelease: true, ..PkgRule::default() };
+        let info = checker.check(&parsed, &rule).await;
+        eprintln!("libseccomp latest={:?} tag={:?} tarball={:?} hash={:?} err={:?}",
+            info.latest_version, info.latest_tag, info.upstream_tarball_url,
+            info.latest_hash_sha256, info.check_error);
+        assert_eq!(info.latest_version.as_deref(), Some("2.6.2"));
+        assert_eq!(info.latest_tag.as_deref(), Some("v2.6.2"));
+        assert_eq!(
+            info.upstream_tarball_url.as_deref(),
+            Some("https://github.com/seccomp/libseccomp/releases/download/v2.6.2/libseccomp-2.6.2.tar.gz"),
+        );
+        assert_eq!(
+            info.latest_hash_sha256.as_deref(),
+            Some("6b845d352c6d7887d8d134c43d86850d40f5dcee11ad1675c18197ae4d869d42"),
+        );
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_integration_yaml_version_discovery() {
+        use crate::makefile_parser::parse_makefile;
+        use std::path::Path;
+        let path = Path::new("/home/zag/OpenWrt/package/zagwrt/master/packages/libs/yaml/Makefile");
+        if !path.exists() { return; }
+        let mut parsed = parse_makefile(path).unwrap().unwrap();
+        parsed.pkg_hash = None;
+        eprintln!("yaml source_type={:?} urls={:?} file={:?} effective={}",
+            parsed.source_type, parsed.source_urls, parsed.source_file, parsed.effective_version());
+        let cfg = crate::config::Config::load();
+        let checker = UpstreamChecker::new(cfg.github_token.as_deref(), 30, 1).unwrap();
+        let rule = PkgRule { include_prerelease: true, ..PkgRule::default() };
+        let info = checker.check(&parsed, &rule).await;
+        eprintln!("yaml latest={:?} tag={:?} tarball={:?} hash={:?} write_ver={:?} is_newer={} phantom={} outdated={:?} err={:?} backend={}",
+            info.latest_version, info.latest_tag, info.upstream_tarball_url,
+            info.latest_hash_sha256, info.write_pkg_version, info.is_newer, info.phantom_version, info.is_outdated,
+            info.check_error, info.source_backend);
+        // Post-migration the Makefile declares GitHub release assets at
+        // 0.2.7.  If the local copy still carries the phantom 1.1.2 the
+        // checker must flag it; after the fix this test validates the
+        // migrated artifact end-to-end instead.
+        if parsed.pkg_version == "1.1.2" {
+            assert!(info.is_newer);
+            assert!(info.phantom_version, "phantom 1.1.2 must be detected");
+        } else {
+            assert_eq!(parsed.pkg_version, "0.2.7");
+            let got = checker.download_and_hash_openwrt(
+                &parsed,
+                info.write_pkg_version.as_deref().unwrap_or("0.2.7"),
+                info.latest_tag.as_deref(),
+                cfg.dl_path.as_deref(),
+            ).await.expect("openwrt hash");
+            eprintln!("yaml openwrt hash={}", got);
+            assert_eq!(
+                got,
+                "0c39256b8be0fc689f5c7bfdea1bc9f3fb1fd648468fd3cc6fd375e09ffb6f13",
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_integration_syslog_ng_release_asset_url_and_hash() {
+        use crate::makefile_parser::parse_makefile;
+        use std::path::Path;
+        let path = Path::new("/run/media/zag/67671017-8ebc-495b-8b22-c4f3dad56dbd/zagwrt/openwrt-25.12/feeds/packages/admin/syslog-ng/Makefile");
+        if !path.exists() { return; }
+        let parsed = parse_makefile(path).unwrap().unwrap();
+        eprintln!("syslog-ng source_type={:?} urls={:?} file={:?} hash={:?}", parsed.source_type, parsed.source_urls, parsed.source_file, parsed.pkg_hash);
+        let cfg = crate::config::Config::load();
+        let checker = UpstreamChecker::new(cfg.github_token.as_deref(), 60, 1).unwrap();
+        let rule = PkgRule { include_prerelease: true, ..PkgRule::default() };
+        let info = checker.check(&parsed, &rule).await;
+        eprintln!("syslog-ng latest={:?} tag={:?} tarball={:?} hash={:?} err={:?} phantom={:?} mismatch={:?} outdated={:?}",
+            info.latest_version, info.latest_tag, info.upstream_tarball_url,
+            info.latest_hash_sha256, info.check_error, info.phantom_version,
+            info.hash_mismatch, info.is_outdated);
+        assert_eq!(info.latest_version.as_deref(), Some("4.13.1"));
+        assert_eq!(
+            info.upstream_tarball_url.as_deref(),
+            Some("https://github.com/syslog-ng/syslog-ng/releases/download/syslog-ng-4.13.1/syslog-ng-4.13.1.tar.gz"),
+        );
+        assert_eq!(
+            info.latest_hash_sha256.as_deref(),
+            Some("aba5e2d59185974c6fcfa3ea0b9841d51e11d5ed5563809aa2049cb3993db13b"),
+        );
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_integration_liburing_codeload_upgrade() {
+        use crate::makefile_parser::parse_makefile;
+        use std::path::Path;
+        let path = Path::new("/run/media/zag/67671017-8ebc-495b-8b22-c4f3dad56dbd/zagwrt/openwrt-25.12/feeds/packages/libs/liburing/Makefile");
+        if !path.exists() { return; }
+        let parsed = parse_makefile(path).unwrap().unwrap();
+        eprintln!("liburing source_type={:?} urls={:?} file={:?} hash={:?}", parsed.source_type, parsed.source_urls, parsed.source_file, parsed.pkg_hash);
+        let cfg = crate::config::Config::load();
+        let checker = UpstreamChecker::new(cfg.github_token.as_deref(), 60, 1).unwrap();
+        let rule = PkgRule { include_prerelease: true, ..PkgRule::default() };
+        let info = checker.check(&parsed, &rule).await;
+        eprintln!("liburing latest={:?} tag={:?} tarball={:?} hash={:?} err={:?} phantom={:?} outdated={:?} write={:?}",
+            info.latest_version, info.latest_tag, info.upstream_tarball_url,
+            info.latest_hash_sha256, info.check_error, info.phantom_version,
+            info.is_outdated, info.write_pkg_version);
+        // Version discovery: 2.16 final correctly outranks the rc line.
+        assert_eq!(info.latest_version.as_deref(), Some("2.16"));
+        // The fixed Makefile is current, so the 0.1.119 verify path must have
+        // downloaded the exact codeload artifact and confirmed the hash —
+        // codeload has no API digest, so this proves end-to-end retrieval.
+        assert_eq!(info.is_outdated, Some(false));
+        assert_eq!(info.hash_mismatch, Some(false));
+        assert_eq!(
+            info.latest_hash_sha256.as_deref(),
+            Some("6120bdc3e5ee45ac05a55016355524c2532c3de9f62b945132b723ddf0d7604a"),
+        );
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_integration_fuse3_release_asset_url_and_hash() {
+        use crate::makefile_parser::parse_makefile;
+        use std::path::Path;
+        let path = Path::new("/home/zag/OpenWrt/package/zagwrt/master/packages/utils/fuse3/Makefile");
+        if !path.exists() { return; }
+        let parsed = parse_makefile(path).unwrap().unwrap();
+        eprintln!("fuse3 source_type={:?} urls={:?} file={:?} hash={:?}", parsed.source_type, parsed.source_urls, parsed.source_file, parsed.pkg_hash);
+        let cfg = crate::config::Config::load();
+        let checker = UpstreamChecker::new(cfg.github_token.as_deref(), 60, 1).unwrap();
+        let rule = PkgRule { include_prerelease: true, ..PkgRule::default() };
+        let info = checker.check(&parsed, &rule).await;
+        eprintln!("fuse3 latest={:?} tag={:?} tarball={:?} hash={:?} err={:?} phantom={:?} mismatch={:?}",
+            info.latest_version, info.latest_tag, info.upstream_tarball_url,
+            info.latest_hash_sha256, info.check_error, info.phantom_version, info.hash_mismatch);
+        // The Makefile declares the uploaded release asset URL, so artifact
+        // identity is the asset — NOT the autogenerated codeload tarball.
+        assert_eq!(info.latest_version.as_deref(), Some("3.18.3"));
+        assert_eq!(
+            info.upstream_tarball_url.as_deref(),
+            Some("https://github.com/libfuse/libfuse/releases/download/fuse-3.18.3/fuse-3.18.3.tar.gz"),
+        );
+        assert_eq!(
+            info.latest_hash_sha256.as_deref(),
+            Some("bcd19582c5e30f7fe45dd86a5540e998590aa01903afc7ebcbeea6c8ac5421ee"),
+        );
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_integration_php8_url_and_hash() {
+        use crate::makefile_parser::parse_makefile;
+        use std::path::Path;
+        let path = Path::new("/home/zag/OpenWrt/package/zagwrt/master/packages/lang/php8/Makefile");
+        if !path.exists() { return; }
+        let parsed = parse_makefile(path).unwrap().unwrap();
+        eprintln!("php8 source_type={:?} urls={:?} file={:?} hash={:?}", parsed.source_type, parsed.source_urls, parsed.source_file, parsed.pkg_hash);
+        let cfg = crate::config::Config::load();
+        let checker = UpstreamChecker::new(cfg.github_token.as_deref(), 60, 1).unwrap();
+        let rule = PkgRule { include_prerelease: true, ..PkgRule::default() };
+        let info = checker.check(&parsed, &rule).await;
+        eprintln!("php8 latest={:?} tag={:?} tarball={:?} hash={:?} err={:?} phantom={:?} mismatch={:?}",
+            info.latest_version, info.latest_tag, info.upstream_tarball_url,
+            info.latest_hash_sha256, info.check_error, info.phantom_version, info.hash_mismatch);
+        // php.net serves no directory index, so version metadata falls back
+        // to Repology/Anitya — but hash verification downloads the exact
+        // artifact named by PKG_SOURCE and must surface the correct digest.
+        assert_eq!(info.latest_version.as_deref(), Some("8.6.1"));
+        assert_eq!(info.is_outdated, Some(false));
+        assert_eq!(info.hash_mismatch, Some(true),
+            "Makefile hash 6a8bebaa... is wrong and must be flagged");
+        assert_eq!(
+            info.latest_hash_sha256.as_deref(),
+            Some("0f10e14e6ba8727db99623ec63f71db63f7057bb64553b6da5b6332673cb95dd"),
+        );
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_integration_libjpeg_turbo_release_asset_url_and_hash() {
+        use crate::makefile_parser::parse_makefile;
+        use std::path::Path;
+        let path = Path::new("/home/zag/OpenWrt/package/zagwrt/master/packages/libs/libjpeg-turbo/Makefile");
+        if !path.exists() { return; }
+        let mut parsed = parse_makefile(path).unwrap().unwrap();
+        parsed.pkg_hash = None;
+        eprintln!("libjpeg-turbo source_type={:?} urls={:?} file={:?}", parsed.source_type, parsed.source_urls, parsed.source_file);
+        let cfg = crate::config::Config::load();
+        let checker = UpstreamChecker::new(cfg.github_token.as_deref(), 30, 1).unwrap();
+        let rule = PkgRule { include_prerelease: true, ..PkgRule::default() };
+        let info = checker.check(&parsed, &rule).await;
+        eprintln!("libjpeg-turbo latest={:?} tag={:?} tarball={:?} hash={:?} err={:?}",
+            info.latest_version, info.latest_tag, info.upstream_tarball_url,
+            info.latest_hash_sha256, info.check_error);
+        assert_eq!(info.latest_version.as_deref(), Some("3.2.2"));
+        assert_eq!(
+            info.upstream_tarball_url.as_deref(),
+            Some("https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.2.2/libjpeg-turbo-3.2.2.tar.gz"),
+        );
+        assert_eq!(
+            info.latest_hash_sha256.as_deref(),
+            Some("6d47c2b56790451c118a7a5d6a905c7a0f0ca51ba7adeaf5321f576d95ed385a"),
+        );
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_integration_shadow_release_asset_url_and_hash() {
+        use crate::makefile_parser::parse_makefile;
+        use std::path::Path;
+        let path = Path::new("/home/zag/OpenWrt/package/zagwrt/master/packages/utils/shadow/Makefile");
+        if !path.exists() { return; }
+        let mut parsed = parse_makefile(path).unwrap().unwrap();
+        parsed.pkg_hash = None;
+        eprintln!("shadow source_type={:?} urls={:?} file={:?}", parsed.source_type, parsed.source_urls, parsed.source_file);
+        let cfg = crate::config::Config::load();
+        let checker = UpstreamChecker::new(cfg.github_token.as_deref(), 30, 1).unwrap();
+        let rule = PkgRule { include_prerelease: true, ..PkgRule::default() };
+        let info = checker.check(&parsed, &rule).await;
+        eprintln!("shadow latest={:?} tag={:?} tarball={:?} hash={:?} err={:?}",
+            info.latest_version, info.latest_tag, info.upstream_tarball_url,
+            info.latest_hash_sha256, info.check_error);
+        assert_eq!(info.latest_version.as_deref(), Some("4.21.1"));
+        assert_eq!(
+            info.upstream_tarball_url.as_deref(),
+            Some("https://github.com/shadow-maint/shadow/releases/download/4.21.1/shadow-4.21.1.tar.xz"),
+        );
+        // NOT d3ba5551... — that is the digest of shadow-4.21.1_src.tar.gz,
+        // a different artifact sharing the name prefix.
+        assert_eq!(
+            info.latest_hash_sha256.as_deref(),
+            Some("152995040083fff50aab77be76e674efe1dab32958e03deb37f8cbd06efb0e5a"),
+        );
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_integration_libpam_release_asset_url_and_hash() {
+        use crate::makefile_parser::parse_makefile;
+        use std::path::Path;
+        let path = Path::new("/home/zag/OpenWrt/package/zagwrt/master/packages/libs/libpam/Makefile");
+        if !path.exists() { return; }
+        let mut parsed = parse_makefile(path).unwrap().unwrap();
+        parsed.pkg_hash = None;
+        eprintln!("libpam source_type={:?} urls={:?} file={:?}", parsed.source_type, parsed.source_urls, parsed.source_file);
+        let cfg = crate::config::Config::load();
+        let checker = UpstreamChecker::new(cfg.github_token.as_deref(), 30, 1).unwrap();
+        let rule = PkgRule { include_prerelease: true, ..PkgRule::default() };
+        let info = checker.check(&parsed, &rule).await;
+        eprintln!("libpam latest={:?} tag={:?} tarball={:?} hash={:?} err={:?}",
+            info.latest_version, info.latest_tag, info.upstream_tarball_url,
+            info.latest_hash_sha256, info.check_error);
+        assert_eq!(info.latest_version.as_deref(), Some("1.7.4"));
+        // Asset name uses the upstream project capitalization, not PKG_NAME.
+        assert_eq!(
+            info.upstream_tarball_url.as_deref(),
+            Some("https://github.com/linux-pam/linux-pam/releases/download/v1.7.4/Linux-PAM-1.7.4.tar.xz"),
+        );
+        assert_eq!(
+            info.latest_hash_sha256.as_deref(),
+            Some("c343f85891c6fbdd039599612a63144a4c6ebc1b74cad7cfd1e49315d67c0ab2"),
+        );
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_integration_libsodium_source_hash() {
+        use crate::makefile_parser::parse_makefile;
+        use std::path::Path;
+        let path = Path::new("/home/zag/OpenWrt/package/zagwrt/master/packages/libs/libsodium/Makefile");
+        if !path.exists() { return; }
+        let mut parsed = parse_makefile(path).unwrap().unwrap();
+        parsed.pkg_hash = None;
+        eprintln!("libsodium source_type={:?} urls={:?} file={:?}", parsed.source_type, parsed.source_urls, parsed.source_file);
+        let cfg = crate::config::Config::load();
+        let checker = UpstreamChecker::new(cfg.github_token.as_deref(), 30, 1).unwrap();
+        let rule = PkgRule { include_prerelease: true, ..PkgRule::default() };
+        let info = checker.check(&parsed, &rule).await;
+        eprintln!("libsodium latest={:?} tag={:?} tarball={:?} hash={:?} err={:?} backend={}",
+            info.latest_version, info.latest_tag, info.upstream_tarball_url,
+            info.latest_hash_sha256, info.check_error, info.source_backend);
+        assert_eq!(info.latest_version.as_deref(), Some("1.0.23"));
+        let tarball = info.upstream_tarball_url.as_deref().expect("libsodium tarball url");
+        assert!(tarball.ends_with("/libsodium-1.0.23.tar.gz"), "unexpected artifact: {}", tarball);
+        assert!(!tarball.contains("mingw"));
+        let hash = checker.download_and_hash_openwrt(
+            &parsed,
+            info.write_pkg_version.as_deref().unwrap_or("1.0.23"),
+            info.latest_tag.as_deref(),
+            cfg.dl_path.as_deref(),
+        ).await.expect("libsodium exact source hash");
+        eprintln!("libsodium openwrt hash={}", hash);
+        assert_eq!(hash, "7a43b97568d3a6b6dbfe1ccef8f13a7a0a04d8ec06499c0353014d5bfe47adf4");
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_integration_containerd_docker_codeload_hash_and_short_commit() {
+        use crate::makefile_parser::parse_makefile;
+        use std::path::Path;
+        let cases = [
+            ("utils/containerd", "containerd", "2.4.4",
+             "https://codeload.github.com/containerd/containerd/tar.gz/v2.4.4?",
+             "2b0627201f26aae996f7b38497be1b1468b15f686a1222be3fd9f6cf1e7fe4f0"),
+            ("utils/dockerd", "dockerd", "29.10.2",
+             "https://codeload.github.com/moby/moby/tar.gz/docker-v29.10.2?",
+             "caf374d29b3436b06a77c6878d305df061aab2c5fbac493f28ca4a5b257f5e5b"),
+            ("utils/docker", "docker", "29.10.2",
+             "https://codeload.github.com/docker/cli/tar.gz/v29.10.2?",
+             "484b866122bdd9a6487cba611b1dc8cd0fa1f5103555ea6fcfd313f3350b486b"),
+        ];
+        let cfg = crate::config::Config::load();
+        let checker = UpstreamChecker::new(cfg.github_token.as_deref(), 30, 1).unwrap();
+        let rule = PkgRule { include_prerelease: true, ..PkgRule::default() };
+        let expected_short: std::collections::HashMap<&str, Option<&str>> = [
+            ("containerd", None),
+            ("dockerd", Some("d47b472")),
+            // Peeled commit of annotated tag v29.10.2 — NOT the tag object
+            // sha 42ad5c9.  Matches git-short-commit.sh peel semantics.
+            ("docker", Some("57d3ebd")),
+        ].into_iter().collect();
+        for (dir, name, ver, _url, hash) in cases {
+            let path_string = format!("/home/zag/OpenWrt/package/zagwrt/master/packages/{}/Makefile", dir);
+            let path = Path::new(&path_string);
+            if !path.exists() { continue; }
+            let mut parsed = parse_makefile(path).unwrap().unwrap();
+            parsed.pkg_hash = None;
+            eprintln!("{} source_type={:?} urls={:?} file={:?}", name, parsed.source_type, parsed.source_urls, parsed.source_file);
+            let info = checker.check(&parsed, &rule).await;
+            eprintln!("{} latest={:?} tag={:?} tarball={:?} hash={:?} short_commit={:?} err={:?}",
+                name, info.latest_version, info.latest_tag, info.upstream_tarball_url,
+                info.latest_hash_sha256, info.write_pkg_git_short_commit, info.check_error);
+            assert_eq!(info.latest_version.as_deref(), Some(ver), "{} latest", name);
+            assert_eq!(
+                info.write_pkg_git_short_commit.as_deref(),
+                expected_short[name],
+                "{} short commit", name,
+            );
+            // hash comes from the exact codeload artifact the Makefile declares
+            let got = checker.download_and_hash_openwrt(
+                &parsed,
+                info.write_pkg_version.as_deref().unwrap_or(ver),
+                info.latest_tag.as_deref(),
+                cfg.dl_path.as_deref(),
+            ).await.expect("codeload hash");
+            eprintln!("{} openwrt hash={}", name, got);
+            assert_eq!(got, hash, "{} hash", name);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_integration_libcap_ng_codeload_hash() {
+        use crate::makefile_parser::parse_makefile;
+        use std::path::Path;
+        let path = Path::new("/home/zag/OpenWrt/package/zagwrt/master/packages/libs/libcap-ng/Makefile");
+        if !path.exists() { return; }
+        let mut parsed = parse_makefile(path).unwrap().unwrap();
+        parsed.pkg_hash = None;
+        eprintln!("libcap-ng source_type={:?} urls={:?} file={:?} effective={}",
+            parsed.source_type, parsed.source_urls, parsed.source_file,
+            parsed.effective_version());
+        let cfg = crate::config::Config::load();
+        let checker = UpstreamChecker::new(cfg.github_token.as_deref(), 30, 1).unwrap();
+        let rule = PkgRule { include_prerelease: true, ..PkgRule::default() };
+        let info = checker.check(&parsed, &rule).await;
+        eprintln!("libcap-ng latest={:?} tag={:?} tarball={:?} write_ver={:?} err={:?} backend={}",
+            info.latest_version, info.latest_tag, info.upstream_tarball_url,
+            info.write_pkg_version, info.check_error, info.source_backend);
+        let got = checker.download_and_hash_openwrt(
+            &parsed,
+            info.write_pkg_version.as_deref().unwrap_or("1.0"),
+            info.latest_tag.as_deref(),
+            cfg.dl_path.as_deref(),
+        ).await.expect("openwrt hash");
+        eprintln!("libcap-ng openwrt hash={}", got);
+        // The hash of the exact codeload artifact.  NOT ab1c42a7... — that is
+        // the digest of sources.openwrt.org/v1.0.tar.gz which serves
+        // *mktorrent* under the colliding generic filename.
+        assert_eq!(
+            got,
+            "c6d1d1bff16023846300bf73b6b06339a1c0753a9c0557500bc3d71e7764f865",
+        );
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_integration_sqlite_src_version_sync_and_hash() {
+        use crate::makefile_parser::parse_makefile;
+        use std::path::Path;
+        let path = Path::new("/home/zag/OpenWrt/package/zagwrt/master/packages/libs/sqlite3/Makefile");
+        if !path.exists() { return; }
+        let mut parsed = parse_makefile(path).unwrap().unwrap();
+        parsed.pkg_hash = None;
+        eprintln!("sqlite source_type={:?} urls={:?} file={:?} src_ver={:?} effective={}",
+            parsed.source_type, parsed.source_urls, parsed.source_file,
+            parsed.pkg_src_version, parsed.effective_version());
+        let cfg = crate::config::Config::load();
+        let checker = UpstreamChecker::new(cfg.github_token.as_deref(), 30, 1).unwrap();
+        let rule = PkgRule { include_prerelease: true, ..PkgRule::default() };
+        let info = checker.check(&parsed, &rule).await;
+        eprintln!("sqlite latest={:?} write_ver={:?} write_src={:?} tarball={:?} err={:?} backend={}",
+            info.latest_version, info.write_pkg_version, info.write_pkg_src_version,
+            info.upstream_tarball_url, info.check_error, info.source_backend);
+        // Version comparison must happen in dotted space (anitya/repology
+        // fallback), not in sqlite's numeric encoding space.
+        assert_eq!(info.latest_version.as_deref(), Some("3.55.0"));
+        // The stale PKG_SRC_VERSION (3530400 = 3.53.4) must be repaired to
+        // the encoding of the current 3.55.0.
+        assert_eq!(info.write_pkg_src_version.as_deref(), Some("3550000"));
+        assert_eq!(
+            info.upstream_tarball_url.as_deref(),
+            Some("https://www.sqlite.org/2026/sqlite-autoconf-3550000.tar.gz"),
+        );
+        let hash = checker.download_and_hash_openwrt(
+            &parsed,
+            info.write_pkg_version.as_deref().unwrap_or("3.55.0"),
+            info.latest_tag.as_deref(),
+            cfg.dl_path.as_deref(),
+        ).await.expect("sqlite exact source hash");
+        eprintln!("sqlite openwrt hash={}", hash);
+        assert_eq!(hash, "1d9c4569215c99f8e8e1c4a8aa405a89105de45bb1ce010a6bfba9dfa74049e8");
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_integration_libxkbcommon_derived_tag_mirror_hash() {
+        use crate::makefile_parser::parse_makefile;
+        use std::path::Path;
+        let path = Path::new("/home/zag/OpenWrt/package/zagwrt/master/video/libs/libxkbcommon/Makefile");
+        if !path.exists() { return; }
+        let parsed = parse_makefile(path).unwrap().unwrap();
+        assert!(parsed.pkg_source_version_is_derived);
+        let cfg = crate::config::Config::load();
+        let checker = UpstreamChecker::new(cfg.github_token.as_deref(), 30, 2).unwrap();
+        let rule = PkgRule { include_prerelease: true, ..PkgRule::default() };
+        let info = checker.check(&parsed, &rule).await;
+        eprintln!("libxkbcommon latest={:?} tag={:?} write_ver={:?} write_src={:?} err={:?}",
+            info.latest_version, info.latest_tag, info.write_pkg_version,
+            info.write_pkg_source_version, info.check_error);
+        assert_eq!(info.latest_version.as_deref(), Some("1.14.0.beta2"));
+        assert_eq!(info.latest_tag.as_deref(), Some("xkbcommon-1.14.0-beta2"));
+        assert_eq!(info.write_pkg_source_version.as_deref(), Some("xkbcommon-1.14.0-beta2"));
+        let hash = checker.download_and_hash_openwrt(
+            &parsed,
+            info.write_pkg_version.as_deref().unwrap(),
+            info.latest_tag.as_deref(),
+            None,
+        ).await.expect("libxkbcommon git mirror tarball hash");
+        assert_eq!(hash.len(), 64);
+        assert!(hash.chars().all(|c| c.is_ascii_hexdigit()));
+        eprintln!("libxkbcommon mirror hash={}", hash);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_integration_bmx7_commit_is_available_from_upstream_check() {
+        use crate::makefile_parser::parse_makefile;
+        use std::path::Path;
+        let path = Path::new("/home/zag/OpenWrt/package/zagwrt/master/packages/net/bmx7/Makefile");
+        if !path.exists() { return; }
+        let parsed = parse_makefile(path).unwrap().unwrap();
+        let cfg = crate::config::Config::load();
+        let checker = UpstreamChecker::new(cfg.github_token.as_deref(), 30, 0).unwrap();
+        let info = checker.check(&parsed, &PkgRule::default()).await;
+        eprintln!("bmx7 latest={:?} commit={:?} write_src={:?} err={:?}",
+            info.latest_version, info.latest_commit, info.write_pkg_source_version, info.check_error);
+        let commit = info.write_pkg_source_version.as_deref().expect("target commit");
+        assert_eq!(commit.len(), 40);
+        assert!(commit.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(info.latest_commit.as_deref(), Some(commit));
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_integration_rtl_sdr_bare_gitea_detection() {
+        use crate::makefile_parser::parse_makefile;
+        use std::path::Path;
+        let path = Path::new("/home/zag/OpenWrt/package/zagwrt/master/packages/utils/rtl-sdr/Makefile");
+        if !path.exists() { return; }
+        let parsed = parse_makefile(path).unwrap().unwrap();
+        eprintln!("rtl-sdr source_type={:?}", parsed.source_type);
+        let checker = UpstreamChecker::new(None, 30, 0).unwrap();
+        let info = checker.check(&parsed, &PkgRule::default()).await;
+        eprintln!("rtl-sdr latest={:?} tag={:?} write_ver={:?} write_src={:?} tarball={:?} err={:?} backend={}",
+            info.latest_version, info.latest_tag, info.write_pkg_version,
+            info.write_pkg_source_version, info.upstream_tarball_url,
+            info.check_error, info.source_backend);
+        assert_eq!(info.latest_version.as_deref(), Some("2.0.3"));
+        assert_eq!(info.latest_tag.as_deref(), Some("v2.0.3"));
+        assert_eq!(info.write_pkg_source_version.as_deref(), Some("v2.0.3"));
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_integration_rtl_sdr_git_mirror_hash_reproducible() {
+        use crate::makefile_parser::parse_makefile;
+        use std::path::Path;
+        let path = Path::new("/home/zag/OpenWrt/package/zagwrt/master/packages/utils/rtl-sdr/Makefile");
+        if !path.exists() { return; }
+        let parsed = parse_makefile(path).unwrap().unwrap();
+        let checker = UpstreamChecker::new(None, 30, 0).unwrap();
+        // PKG_VERSION is already 2.0.3 while PKG_SOURCE_VERSION is v2.0.2.
+        // This combination has a known-good OpenWrt mirror hash in the Makefile,
+        // making it an exact regression test for DownloadMethod/rawgit semantics.
+        let hash = checker.download_and_hash_openwrt(
+            &parsed,
+            "2.0.3",
+            Some("v2.0.2"),
+            None,
+        ).await.expect("generate rtl-sdr git mirror tarball");
+        assert_eq!(hash, "c2840c219340addad7021a388050e264c8b8a1ee4315a2ff4dfee55db3fa42ac");
+
+        // Later retries fall back to a full clone.  It must produce the
+        // identical deterministic mirror tarball even though the clone object
+        // transfer strategy differs.
+        let full_clone_hash = checker.download_and_hash_openwrt_git_once(
+            &parsed,
+            "2.0.3",
+            Some("v2.0.2"),
+            None,
+            false,
+        ).await.expect("generate rtl-sdr mirror tarball from full clone");
+        assert_eq!(full_clone_hash, hash);
+
+        // The latest tag must also checkout and produce a different mirror
+        // tarball even though the output filename remains rtl-sdr-2.0.3.tar.zst.
+        let latest_hash = checker.download_and_hash_openwrt(
+            &parsed,
+            "2.0.3",
+            Some("v2.0.3"),
+            None,
+        ).await.expect("generate latest rtl-sdr git mirror tarball");
+        assert_eq!(latest_hash.len(), 64);
+        assert_ne!(latest_hash, hash);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_integration_reported_hash_failure_batch() {
+        use crate::makefile_parser::parse_makefile;
+        use std::path::Path;
+        let cfg = crate::config::Config::load();
+        let checker = UpstreamChecker::new(cfg.github_token.as_deref(), 30, 0).unwrap();
+        let rule = PkgRule { include_prerelease: true, ..PkgRule::default() };
+        let dl = Some("/run/media/zag/67671017-8ebc-495b-8b22-c4f3dad56dbd/zagwrt/openwrt-25.12/dl");
+        let cases = [
+            "/home/zag/OpenWrt/package/zagwrt/master/packages/lang/lua/lualanes/Makefile",
+            "/home/zag/OpenWrt/package/zagwrt/master/packages/lang/lua/luv/Makefile",
+            "/home/zag/OpenWrt/package/zagwrt/master/packages/libs/efivar/Makefile",
+            "/home/zag/OpenWrt/package/zagwrt/master/packages/libs/liburing/Makefile",
+            "/home/zag/OpenWrt/package/zagwrt/master/packages/net/3proxy/Makefile",
+            "/home/zag/OpenWrt/package/zagwrt/master/packages/net/gost/Makefile",
+            "/home/zag/OpenWrt/package/zagwrt/master/packages/net/n2n/Makefile",
+            "/home/zag/OpenWrt/package/zagwrt/master/packages/net/smcroute/Makefile",
+            "/home/zag/OpenWrt/package/zagwrt/master/packages/net/prplmesh/Makefile",
+            "/home/zag/OpenWrt/package/zagwrt/master/packages/net/sing-box/Makefile",
+            "/home/zag/OpenWrt/package/zagwrt/master/packages/utils/fan2go/Makefile",
+            "/home/zag/OpenWrt/package/zagwrt/master/packages/utils/hwinfo/Makefile",
+            "/home/zag/OpenWrt/package/zagwrt/master/routing/ndppd/Makefile",
+            "/home/zag/OpenWrt/package/zagwrt/master/video/utils/kmscon/Makefile",
+            "/home/zag/OpenWrt/package/zagwrt/master/packages/utils/syncthing/Makefile",
+            "/home/zag/OpenWrt/package/zagwrt/master/packages/utils/rtl-sdr/Makefile",
+        ];
+        let mut failures = Vec::new();
+        for case in cases {
+            let path = Path::new(case);
+            if !path.exists() { continue; }
+            let parsed = parse_makefile(path).unwrap().unwrap();
+            let info = checker.check(&parsed, &rule).await;
+            let Some(new_version) = info.write_pkg_version.clone().or(info.latest_version.clone()) else {
+                failures.push(format!("{}: no writable version (err={:?})", parsed.pkg_name, info.check_error));
+                continue;
+            };
+            let openwrt_result = checker.download_and_hash_openwrt(
+                &parsed, &new_version, info.latest_tag.as_deref(), dl,
+            ).await;
+            let result = match openwrt_result {
+                Ok(hash) => Ok(hash),
+                Err(openwrt_err) => {
+                    if let Some(url) = info.upstream_tarball_url.as_deref() {
+                        let fname = url.rsplit('/').next()
+                            .and_then(|s| s.split('?').next())
+                            .filter(|s| archive_extension(s).is_some())
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| format!("{}-{}.tar.gz", parsed.pkg_name, new_version));
+                        checker.download_and_hash(url, &fname, dl).await
+                            .map_err(|direct_err| anyhow::anyhow!("openwrt: {}; direct: {}", openwrt_err, direct_err))
+                    } else {
+                        Err(openwrt_err)
+                    }
+                }
+            };
+            match result {
+                Ok(hash) => eprintln!("HASHOK {} {} {} {}", parsed.pkg_name, new_version, hash, info.upstream_tarball_url.as_deref().unwrap_or("-")),
+                Err(e) => {
+                    eprintln!("HASHFAIL {} {} {:?} tarball={:?}", parsed.pkg_name, new_version, e, info.upstream_tarball_url);
+                    failures.push(format!("{}: {}", parsed.pkg_name, e));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "hash failures:\n{}", failures.join("\n"));
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_integration_llvm_skips_init_without_source_asset() {
+        use crate::makefile_parser::parse_makefile;
+        use std::path::Path;
+        let path = Path::new("/home/zag/OpenWrt/package/zagwrt/master/video/libs/llvm/Makefile");
+        if !path.exists() { return; }
+        let parsed = parse_makefile(path).unwrap().unwrap();
+        let cfg = crate::config::Config::load();
+        let checker = UpstreamChecker::new(cfg.github_token.as_deref(), 30, 0).unwrap();
+        let rule = PkgRule { include_prerelease: true, ..PkgRule::default() };
+        let info = checker.check(&parsed, &rule).await;
+        eprintln!("llvm latest={:?} tag={:?} tarball={:?} err={:?}",
+            info.latest_version, info.latest_tag, info.upstream_tarball_url, info.check_error);
+        assert_eq!(info.latest_version.as_deref(), Some("23.1.8"));
+        assert!(info.upstream_tarball_url.as_deref().unwrap_or("")
+            .ends_with("/llvm-project-23.1.8.src.tar.xz"));
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_integration_openwrt_hash_llvm_source_asset() {
+        use crate::makefile_parser::parse_makefile;
+        use std::path::Path;
+        let path = Path::new("/home/zag/OpenWrt/package/zagwrt/master/video/libs/llvm/Makefile");
+        if !path.exists() { return; }
+        let parsed = parse_makefile(path).unwrap().unwrap();
+        let checker = UpstreamChecker::new(None, 30, 0).unwrap();
+        let hash = checker.download_and_hash_openwrt(
+            &parsed,
+            "23.1.8",
+            Some("llvmorg-23.1.8"),
+            Some("/run/media/zag/67671017-8ebc-495b-8b22-c4f3dad56dbd/zagwrt/openwrt-25.12/dl"),
+        ).await.expect("llvm source asset should download");
+        // Independent upstream value (also published by downstream distros).
+        // The zagwrt Makefile previously carried a stale hash for this asset;
+        // the important regression is that the tool resolves and downloads the
+        // real llvmorg-23.1.8 source asset instead of the nonexistent 24-init one.
+        assert_eq!(hash, "3c29e3e3f31b01df916fabbbf3590bb1901e6e88f96daa1891f9722a33916433");
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_integration_openwrt_hash_sing_box_uses_latest_codeload_ref() {
+        use crate::makefile_parser::parse_makefile;
+        use std::path::Path;
+        let path = Path::new("/home/zag/OpenWrt/package/zagwrt/master/packages/net/sing-box/Makefile");
+        if !path.exists() { return; }
+        let parsed = parse_makefile(path).unwrap().unwrap();
+        let checker = UpstreamChecker::new(None, 30, 0).unwrap();
+        let hash = checker.download_and_hash_openwrt(
+            &parsed,
+            "1.15.0-beta.6",
+            Some("v1.15.0-beta.6"),
+            Some("/run/media/zag/67671017-8ebc-495b-8b22-c4f3dad56dbd/zagwrt/openwrt-25.12/dl"),
+        ).await.expect("sing-box latest codeload tarball should download");
+        assert_eq!(hash.len(), 64);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_integration_openwrt_hash_luv_uses_real_version_in_url_and_filename() {
+        use crate::makefile_parser::parse_makefile;
+        use std::path::Path;
+        let path = Path::new("/home/zag/OpenWrt/package/zagwrt/master/packages/lang/lua/luv/Makefile");
+        if !path.exists() { return; }
+        let parsed = parse_makefile(path).unwrap().unwrap();
+        let checker = UpstreamChecker::new(None, 30, 0).unwrap();
+        let hash = checker.download_and_hash_openwrt(
+            &parsed,
+            "1.53.0-1",
+            Some("1.53.0-1"),
+            Some("/run/media/zag/67671017-8ebc-495b-8b22-c4f3dad56dbd/zagwrt/openwrt-25.12/dl"),
+        ).await.expect("luv latest release asset should download");
+        assert_eq!(hash.len(), 64);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_integration_libslirp_gitlab_update_fields() {
+        use crate::makefile_parser::parse_makefile;
+        use std::path::Path;
+        let path = Path::new("/home/zag/OpenWrt/package/zagwrt/master/packages/libs/libslirp/Makefile");
+        if !path.exists() { return; }
+        let parsed = parse_makefile(path).unwrap().unwrap();
+        let checker = UpstreamChecker::new(None, 30, 0).unwrap();
+        let rule = PkgRule {
+            gitlab: Some("gitlab.freedesktop.org:slirp/libslirp".to_string()),
+            ..PkgRule::default()
+        };
+        let info = checker.check(&parsed, &rule).await;
+        eprintln!("latest={:?} tag={:?} write={:?} tarball={:?} error={:?} backend={}",
+            info.latest_version, info.latest_tag, info.write_pkg_version,
+            info.upstream_tarball_url, info.check_error, info.source_backend);
+        let latest = info.latest_version.as_deref().expect("latest version");
+        assert_eq!(info.write_pkg_version.as_deref(), Some(latest));
+        let tag = info.latest_tag.as_deref().expect("latest tag");
+        assert!(info.upstream_tarball_url.as_deref().unwrap_or("")
+            .contains(&format!("/-/archive/{}/", tag)));
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_integration_prplmesh_gitlab_latest() {
+        use crate::makefile_parser::parse_makefile;
+        use std::path::Path;
+        let path = Path::new("/home/zag/OpenWrt/package/zagwrt/master/packages/net/prplmesh/Makefile");
+        if !path.exists() { return; }
+        let parsed = parse_makefile(path).unwrap().unwrap();
+        let checker = UpstreamChecker::new(None, 30, 0).unwrap();
+        let rule = PkgRule {
+            include_prerelease: true,
+            ..PkgRule::default()
+        };
+        let info = checker.check(&parsed, &rule).await;
+        eprintln!("prplmesh latest={:?} tag={:?} error={:?} backend={} tarball={:?}",
+            info.latest_version, info.latest_tag, info.check_error, info.source_backend,
+            info.upstream_tarball_url);
+        assert_eq!(info.latest_version.as_deref(), Some("6.3.0"));
+        assert_eq!(info.latest_tag.as_deref(), Some("6.3.0"));
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_integration_bogofilter_gitlab_latest() {
+        use crate::makefile_parser::parse_makefile;
+        use std::path::Path;
+        let path = Path::new("/home/zag/OpenWrt/package/zagwrt/master/packages/mail/bogofilter/Makefile");
+        if !path.exists() { return; }
+        let parsed = parse_makefile(path).unwrap().unwrap();
+        let checker = UpstreamChecker::new(None, 30, 0).unwrap();
+        let rule = PkgRule {
+            include_prerelease: true,
+            ..PkgRule::default()
+        };
+        let info = checker.check(&parsed, &rule).await;
+        eprintln!("bogofilter source_type={:?} latest={:?} tag={:?} error={:?} backend={} tarball={:?}",
+            parsed.source_type, info.latest_version, info.latest_tag, info.check_error, info.source_backend,
+            info.upstream_tarball_url);
+        assert_eq!(info.latest_version.as_deref(), Some("1.3.0.rc2"));
+        assert_eq!(info.latest_tag.as_deref(), Some("bogofilter-1.3.0.rc2"));
     }
 
     #[tokio::test]
@@ -5551,9 +6791,14 @@ mod tests {
             source_file: None,
             source_url_file: None,
             pkg_hash: None,
+            pkg_md5sum: None,
             pkg_source_date: None,
             pkg_source_version: None,
             pkg_source_version_is_derived: false,
+            pkg_src_version: None,
+            pkg_src_version_is_derived: false,
+            pkg_real_version: None,
+            pkg_version_derives_from_real: false,
             source_type: SourceType::Unknown,
             raw_vars: Default::default(),
         }
@@ -5574,13 +6819,145 @@ mod tests {
             check_error: None,
             source_backend: "test".to_string(),
             hash_mismatch: None,
+            latest_md5: None,
             write_pkg_version: Some(latest.to_string()),
+            write_pkg_real_version: None,
+            introduce_real_version: None,
+            phantom_version: false,
             write_pkg_source_version: None,
+            write_pkg_src_version: None,
             write_pkg_source_date: None,
             write_pkg_git_short_commit: None,
-                format_mismatch: false,
-                is_newer: false,
+            write_pkg_md5sum: None,
+            format_mismatch: false,
+            is_newer: false,
         }
+    }
+
+    #[test]
+    fn test_codeload_url_is_complete_without_appending_filename() {
+        let url = "https://codeload.github.com/SagerNet/sing-box/tar.gz/v1.15.0-beta.6?";
+        assert_eq!(archive_extension(url), Some("tar.gz"));
+        assert!(is_direct_archive_download_url(url));
+        assert_eq!(resolve_download_url(url, "sing-box-1.15.0-beta.6.tar.gz"), url);
+
+        let no_query = "https://codeload.github.com/openSUSE/hwinfo/tar.gz/26.0";
+        assert_eq!(archive_extension(no_query), Some("tar.gz"));
+        assert_eq!(resolve_download_url(no_query, "hwinfo-26.0.tar.gz"), no_query);
+    }
+
+    #[test]
+    fn test_regular_download_directory_still_appends_filename() {
+        assert_eq!(
+            resolve_download_url("https://example.com/releases/1.2.3", "pkg-1.2.3.tar.gz"),
+            "https://example.com/releases/1.2.3/pkg-1.2.3.tar.gz"
+        );
+    }
+
+    fn github_asset(name: &str) -> GithubAsset {
+        GithubAsset {
+            name: name.to_string(),
+            browser_download_url: format!("https://download.example/{}", name),
+            digest: None,
+        }
+    }
+
+    #[test]
+    fn test_release_asset_selection_uses_secondary_version_variable() {
+        let mut parsed = make_parsed("1.52.1.0");
+        parsed.pkg_name = "luv".to_string();
+        parsed.source_file = Some("luv-1.52.1-0.tar.gz".to_string());
+        parsed.source_urls = vec![
+            "https://github.com/luvit/luv/releases/download/1.52.1-0".to_string()
+        ];
+        parsed.raw_vars.insert("PKG_REAL_VERSION".to_string(), "1.52.1-0".to_string());
+        parsed.raw_vars.insert("PKG_VERSION".to_string(), "$(subst -,.,$(PKG_REAL_VERSION))".to_string());
+        let rel = GithubRelease {
+            tag_name: "1.53.0-1".to_string(),
+            prerelease: false,
+            draft: false,
+            tarball_url: None,
+            assets: vec![github_asset("luv-1.53.0-1.tar.gz")],
+        };
+        assert_eq!(
+            select_github_release_asset_url(&rel, &parsed, "1.53.0-1").as_deref(),
+            Some("https://download.example/luv-1.53.0-1.tar.gz")
+        );
+    }
+
+    #[test]
+    fn test_release_asset_selection_accepts_nonmechanical_dev_suffix() {
+        let mut parsed = make_parsed("2.6.0");
+        parsed.pkg_name = "smcroute".to_string();
+        parsed.source_file = Some("smcroute-2.6.0.tar.gz".to_string());
+        parsed.source_urls = vec![
+            "https://github.com/troglobit/smcroute/releases/download/2.6.0".to_string()
+        ];
+        parsed.raw_vars.insert("PKG_VERSION".to_string(), "2.6.0".to_string());
+        let rel = GithubRelease {
+            tag_name: "3.0.0-rc2".to_string(),
+            prerelease: true,
+            draft: false,
+            tarball_url: None,
+            assets: vec![github_asset("smcroute-3.0.0-dev.tar.gz")],
+        };
+        assert_eq!(
+            select_github_release_asset_url(&rel, &parsed, "3.0.0-rc2").as_deref(),
+            Some("https://download.example/smcroute-3.0.0-dev.tar.gz")
+        );
+    }
+
+    #[test]
+    fn test_release_asset_selection_prefers_source_shape_among_binaries() {
+        let mut parsed = make_parsed("2.2.0");
+        parsed.pkg_name = "syncthing".to_string();
+        parsed.source_file = Some("syncthing-source-v2.2.0.tar.gz".to_string());
+        parsed.source_urls = vec![
+            "https://github.com/syncthing/syncthing/releases/download/v2.2.0".to_string()
+        ];
+        parsed.raw_vars.insert("PKG_VERSION".to_string(), "2.2.0".to_string());
+        let rel = GithubRelease {
+            tag_name: "v2.2.1-rc.2".to_string(),
+            prerelease: true,
+            draft: false,
+            tarball_url: None,
+            assets: vec![
+                github_asset("syncthing-linux-amd64-v2.2.1-rc.2.tar.gz"),
+                github_asset("syncthing-source-v2.2.1-rc.2.tar.gz"),
+                github_asset("syncthing-windows-amd64-v2.2.1-rc.2.zip"),
+            ],
+        };
+        assert_eq!(
+            select_github_release_asset_url(&rel, &parsed, "2.2.1-rc.2").as_deref(),
+            Some("https://download.example/syncthing-source-v2.2.1-rc.2.tar.gz")
+        );
+    }
+
+    #[test]
+    fn test_release_asset_selection_accepts_dropped_prefix_component() {
+        let mut parsed = make_parsed("3.17.3");
+        parsed.pkg_name = "protobuf-compat".to_string();
+        parsed.source_file = Some("protobuf-cpp-3.17.3.tar.gz".to_string());
+        parsed.source_urls = vec![
+            "https://github.com/google/protobuf/releases/download/v3.17.3".to_string()
+        ];
+        parsed.raw_vars.insert("PKG_VERSION".to_string(), "3.17.3".to_string());
+        let rel = GithubRelease {
+            tag_name: "v38.0-rc1".to_string(),
+            prerelease: true,
+            draft: false,
+            tarball_url: None,
+            assets: vec![
+                github_asset("protobuf-38.0-rc1.bazel.tar.gz"),
+                github_asset("protobuf-38.0-rc1.tar.gz"),
+                github_asset("protobuf-38.0-rc1.zip"),
+                github_asset("protoc-38.0-rc-1-linux-x86_64.zip"),
+            ],
+        };
+        assert_eq!(
+            select_github_release_asset_url(&rel, &parsed, "38.0-rc1").as_deref(),
+            Some("https://download.example/protobuf-38.0-rc1.tar.gz")
+        );
     }
 
     // ── compare_versions ─────────────────────────────────────────────────

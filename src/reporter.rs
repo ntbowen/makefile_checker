@@ -109,7 +109,15 @@ pub fn print_results_table(results: &[CheckResult], lang: Lang) {
             (None, Some(c)) => c[..c.len().min(12)].to_string(),
             (None, None) => "-".to_string(),
         };
-        let note = info.check_error.as_deref().map(|e| translate_error(e, lang)).unwrap_or_default();
+        let mut note = info.check_error.as_deref().map(|e| translate_error(e, lang)).unwrap_or_default();
+        if info.phantom_version {
+            if !note.is_empty() { note.push_str("; "); }
+            note.push_str(crate::i18n::NOTE_PHANTOM_VERSION.get(lang));
+        }
+        if crate::makefile_parser::source_filename_collision_risk(&r.parsed) {
+            if !note.is_empty() { note.push_str("; "); }
+            note.push_str(crate::i18n::NOTE_MIRROR_COLLISION.get(lang));
+        }
 
         let hash_cell = match info.hash_mismatch {
             Some(true) => {

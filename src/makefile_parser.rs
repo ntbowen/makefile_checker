@@ -1759,8 +1759,115 @@ static RE_FREEDESKTOP: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"https?://(?:[^/]+\.)?freedesktop\.org/(?:[^/?]+/)*([^/?]+)/?$").unwrap()
 });
 
+/// Detect whether the expanded PKG_SOURCE filename is a bare version string
+/// with no package-specific prefix (e.g. `v1.0.tar.gz`, `1.0.tar.gz`).
+///
+/// OpenWrt mirrors cache downloaded files by filename only, so such generic
+/// names collide across every project sharing the version number — a real
+/// case: `sources.openwrt.org/v1.0.tar.gz` serves mktorrent's tarball to any
+/// package whose PKG_SOURCE is `v1.0.tar.gz` (libcap-ng).  Besides wasting
+/// the mirror fallthrough at build time, this actively poisons manual hash
+/// verification: hashing the mirror download yields the *other* project's
+/// digest.  The fix is to include the package name in PKG_SOURCE; the
+/// downloaded bytes are identical because the codeload URL ignores the
+/// filename part after `?`.
+pub fn source_filename_collision_risk(parsed: &ParsedMakefile) -> bool {
+    let fname = match &parsed.source_file {
+        Some(f) => f.as_str(),
+        None => return false,
+    };
+    // Strip well-known archive extensions.
+    let stem = {
+        let mut s = fname;
+        for ext in [".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst", ".tgz", ".txz", ".tbz2", ".tar", ".zip"] {
+            if let Some(stripped) = s.strip_suffix(ext) {
+                s = stripped;
+                break;
+            }
+        }
+        s
+    };
+    if stem.is_empty() || stem == fname {
+        return false; // no recognizable extension → not a tarball shape
+    }
+    // Remove the version string (try both PKG_VERSION and REAL_VERSION forms),
+    // plus an optional separator/v prefix around it.  If nothing remains, the
+    // filename is pure version → collision risk.
+    for ver in [parsed.pkg_version.as_str(), parsed.pkg_real_version.as_deref().unwrap_or("")] {
+        if ver.is_empty() { continue; }
+        for pat in [
+            format!("v{}", ver),
+            ver.to_string(),
+        ] {
+            if stem == pat {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_sqlite_version_encode_decode_roundtrip() {
+        assert_eq!(sqlite_encode_version("3.55.0").as_deref(), Some("3550000"));
+        assert_eq!(sqlite_encode_version("3.53.4").as_deref(), Some("3530400"));
+        assert_eq!(sqlite_encode_version("3.56.0").as_deref(), Some("3560000"));
+        assert_eq!(sqlite_decode_version("3550000").as_deref(), Some("3.55.0"));
+        assert_eq!(sqlite_decode_version("3530400").as_deref(), Some("3.53.4"));
+        // Not encodable: two-component or non-numeric versions
+        assert_eq!(sqlite_encode_version("3.55"), None);
+        assert_eq!(sqlite_encode_version("1.14.0.beta2"), None);
+        assert_eq!(sqlite_decode_version("123"), None);
+        assert_eq!(sqlite_decode_version("abc"), None);
+    }
+
+    #[test]
+    fn test_detect_src_version_transform_variants() {
+        // consistent sqlite
+        assert_eq!(
+            detect_src_version_transform("3.55.0", "3550000"),
+            SrcVersionTransform::SqliteNumeric,
+        );
+        // inconsistent sqlite (PKG_VERSION bumped without PKG_SRC_VERSION)
+        assert_eq!(
+            detect_src_version_transform("3.55.0", "3530400"),
+            SrcVersionTransform::SqliteNumeric,
+        );
+        // quickjs hyphenated date
+        assert_eq!(
+            detect_src_version_transform("2026.06.04", "2026-06-04"),
+            SrcVersionTransform::DotToHyphen,
+        );
+        // lua-bit32 independent upstream version
+        assert_eq!(
+            detect_src_version_transform("5.3.0", "0.3"),
+            SrcVersionTransform::Independent,
+        );
+        // identity
+        assert_eq!(
+            detect_src_version_transform("1.2.3", "1.2.3"),
+            SrcVersionTransform::Identity,
+        );
+    }
+
+    #[test]
+    fn test_apply_src_version_transform_variants() {
+        assert_eq!(
+            apply_src_version_transform(SrcVersionTransform::SqliteNumeric, "3.56.0").as_deref(),
+            Some("3560000"),
+        );
+        assert_eq!(
+            apply_src_version_transform(SrcVersionTransform::DotToHyphen, "2026.09.13").as_deref(),
+            Some("2026-09-13"),
+        );
+        assert_eq!(
+            apply_src_version_transform(SrcVersionTransform::Independent, "0.4"),
+            None,
+        );
+    }
+
     use super::*;
     use std::collections::HashMap;
 
@@ -2778,6 +2885,89 @@ PKG_MIRROR_HASH:=abc123\n";
             matches!(&tmpl, TagTemplate::Custom(s) if s == "lf-${VERSION}"),
             "expected Custom(\"lf-${{VERSION}}\"), got {:?}", tmpl
         );
+    }
+
+
+    #[test]
+    fn test_parse_real_version_split_pattern() {
+        // sing-box style split: PKG_VERSION derives from PKG_REAL_VERSION —
+        // upstream comparison must use the raw version, never the mangled one.
+        let content = concat!(
+            "PKG_NAME:=sing-box\n",
+            "PKG_REAL_VERSION:=1.15.0-beta.6\n",
+            "PKG_VERSION:=$(subst -beta.,_beta,$(PKG_REAL_VERSION))\n",
+            "PKG_RELEASE:=1\n",
+            "PKG_SOURCE:=$(PKG_NAME)-$(PKG_REAL_VERSION).tar.gz\n",
+            "PKG_SOURCE_URL:=https://codeload.github.com/SagerNet/sing-box/tar.gz/v$(PKG_REAL_VERSION)?\n",
+            "PKG_HASH:=635a07095c2e105bc49298cca99e99e241c17b9785a0eb0ceac3b18429ca3227\n",
+        );
+        let dir = std::env::temp_dir().join("mfc_realver_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Makefile");
+        std::fs::write(&path, content).unwrap();
+        let parsed = parse_makefile(&path).unwrap().unwrap();
+        assert!(parsed.pkg_version_derives_from_real);
+        assert_eq!(parsed.pkg_real_version.as_deref(), Some("1.15.0-beta.6"));
+        // PKG_VERSION expands to the apk-safe form…
+        assert_eq!(parsed.pkg_version, "1.15.0_beta6");
+        // …but effective_version must be the raw upstream version.
+        assert_eq!(parsed.effective_version(), "1.15.0-beta.6");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn test_parse_plain_makefile_no_real_version() {
+        let content = concat!(
+            "PKG_NAME:=libseccomp\n",
+            "PKG_VERSION:=2.6.2\n",
+            "PKG_RELEASE:=1\n",
+        );
+        let dir = std::env::temp_dir().join("mfc_realver_plain");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Makefile");
+        std::fs::write(&path, content).unwrap();
+        let parsed = parse_makefile(&path).unwrap().unwrap();
+        assert!(!parsed.pkg_version_derives_from_real);
+        assert_eq!(parsed.pkg_real_version, None);
+        assert_eq!(parsed.effective_version(), "2.6.2");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+
+    #[test]
+    fn test_source_filename_collision_risk() {
+        // Parse fixture Makefiles end-to-end so the expanded source_file is
+        // exercised exactly as the parser produces it.
+        fn parse_one(name: &str, version: &str, source: &str) -> ParsedMakefile {
+            let content = format!(
+                "PKG_NAME:={}\nPKG_VERSION:={}\nPKG_SOURCE:={}\nPKG_SOURCE_URL:=https://example.com/dl?\nPKG_HASH:=aa\n",
+                name, version, source,
+            );
+            let dir = std::env::temp_dir().join(format!("mfc_colltest_{}", name));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("Makefile");
+            std::fs::write(&path, content).unwrap();
+            let p = parse_makefile(&path).unwrap().unwrap();
+            std::fs::remove_dir_all(&dir).ok();
+            p
+        }
+
+        // libcap-ng shape: bare v<version> filename collides in mirror caches
+        let p = parse_one("libcap-ng", "1.0", "v$(PKG_VERSION).tar.gz");
+        assert_eq!(p.source_file.as_deref(), Some("v1.0.tar.gz"));
+        assert!(source_filename_collision_risk(&p));
+
+        // no-v variant
+        let p = parse_one("libcap-ng", "1.0", "$(PKG_VERSION).tar.gz");
+        assert!(source_filename_collision_risk(&p));
+
+        // proper package-named filename: safe
+        let p = parse_one("libcap-ng", "1.0", "$(PKG_NAME)-$(PKG_VERSION).tar.gz");
+        assert!(!source_filename_collision_risk(&p));
+
+        // any other name-carrying prefix is fine even if not exactly pkg_name
+        let p = parse_one("protobuf", "38.0", "protobuf-cpp-38.0.tar.gz");
+        assert!(!source_filename_collision_risk(&p));
     }
 
 }

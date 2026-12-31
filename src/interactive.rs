@@ -1447,3 +1447,168 @@ async fn run_check(config: &Config, lang: Lang) -> Result<()> {
     println!();
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_upstream_info(write_src: Option<&str>, latest_commit: Option<&str>) -> UpstreamInfo {
+        UpstreamInfo {
+            pkg_name: "testpkg".to_string(),
+            current_version: "1.0".to_string(),
+            latest_version: None,
+            latest_tag: None,
+            latest_commit: latest_commit.map(str::to_string),
+            upstream_commit: None,
+            latest_hash_sha256: None,
+            is_outdated: None,
+            upstream_url: None,
+            upstream_tarball_url: None,
+            check_error: None,
+            source_backend: "test".to_string(),
+            hash_mismatch: None,
+            write_pkg_version: None,
+            write_pkg_real_version: None,
+            introduce_real_version: None,
+            phantom_version: false,
+            write_pkg_source_version: write_src.map(str::to_string),
+            write_pkg_src_version: None,
+            write_pkg_source_date: None,
+            write_pkg_git_short_commit: None,
+            latest_md5: None,
+            write_pkg_md5sum: None,
+            format_mismatch: false,
+            is_newer: false,
+        }
+    }
+
+    #[test]
+    fn test_known_tracked_commit_prefers_write_pkg_source_version() {
+        let commit = "fb35a98d38fd88b405a57de72f762edcbee7bf51";
+        let info = make_upstream_info(Some(commit), None);
+        assert_eq!(known_tracked_commit(&info).as_deref(), Some(commit));
+    }
+
+    #[test]
+    fn test_known_tracked_commit_falls_back_to_full_latest_commit() {
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let info = make_upstream_info(None, Some(commit));
+        assert_eq!(known_tracked_commit(&info).as_deref(), Some(commit));
+    }
+
+    #[test]
+    fn test_known_tracked_commit_rejects_tags_and_short_hashes() {
+        let info = make_upstream_info(Some("v4.0.13"), Some("abcd1234"));
+        assert_eq!(known_tracked_commit(&info), None);
+    }
+
+    fn make_parsed_for_commit_test() -> crate::makefile_parser::ParsedMakefile {
+        crate::makefile_parser::ParsedMakefile {
+            path: std::path::PathBuf::from("test/Makefile"),
+            folder_name: "test".to_string(),
+            pkg_name: "test".to_string(),
+            pkg_version: "1.0".to_string(),
+            pkg_release: None,
+            source_url: None,
+            source_urls: vec![],
+            source_file: None,
+            source_url_file: None,
+            pkg_hash: None,
+            pkg_md5sum: None,
+            pkg_source_date: None,
+            pkg_source_version: None,
+            pkg_source_version_is_derived: false,
+            pkg_src_version: None,
+            pkg_src_version_is_derived: false,
+            pkg_real_version: None,
+            pkg_version_derives_from_real: false,
+            source_type: SourceType::Unknown,
+            raw_vars: std::collections::HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn test_libxkbcommon_derived_tag_does_not_need_commit_fetch() {
+        let mut parsed = make_parsed_for_commit_test();
+        parsed.pkg_source_version_is_derived = true;
+        assert!(!needs_tracked_commit_fetch(&parsed, "xkbcommon-1.13.3"));
+    }
+
+    #[test]
+    fn test_authoritative_upstream_sha256_accepts_only_full_hex() {
+        let mut info = make_upstream_info(None, None);
+        info.source_backend = "github-release".to_string();
+        info.upstream_tarball_url = Some(
+            "https://github.com/nghttp2/nghttp2/releases/download/v1.72.0/nghttp2-1.72.0.tar.xz".to_string(),
+        );
+        info.latest_hash_sha256 = Some(
+            "19c0d906518f5bdd83d15a682380c5feada51af719ba80060d0d8b770ee7ef6e".to_string(),
+        );
+        assert_eq!(
+            authoritative_upstream_sha256(&info),
+            Some("19c0d906518f5bdd83d15a682380c5feada51af719ba80060d0d8b770ee7ef6e"),
+        );
+        info.latest_hash_sha256 = Some("0c26590f".to_string());
+        assert_eq!(authoritative_upstream_sha256(&info), None);
+        info.latest_hash_sha256 = Some(
+            "19c0d906518f5bdd83d15a682380c5feada51af719ba80060d0d8b770ee7ef6e".to_string(),
+        );
+        info.upstream_tarball_url = Some(
+            "https://codeload.github.com/nghttp2/nghttp2/tar.gz/v1.72.0?".to_string(),
+        );
+        assert_eq!(authoritative_upstream_sha256(&info), None);
+    }
+
+    #[test]
+    fn test_parsed_libxkbcommon_style_tag_does_not_need_commit_fetch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Makefile");
+        std::fs::write(&path, r#"include $(TOPDIR)/rules.mk
+PKG_NAME:=libxkbcommon
+PKG_VERSION:=1.13.3
+PKG_SOURCE_PROTO:=git
+PKG_SOURCE_VERSION:=xkbcommon-$(PKG_VERSION)
+PKG_SOURCE_URL:=https://github.com/xkbcommon/$(PKG_NAME).git
+PKG_MIRROR_HASH:=dummy
+include $(INCLUDE_DIR)/package.mk
+"#).unwrap();
+        let parsed = parse_makefile(&path).unwrap().unwrap();
+        assert!(parsed.pkg_source_version_is_derived);
+        assert_eq!(parsed.pkg_source_version.as_deref(), Some("xkbcommon-1.13.3"));
+        assert!(!needs_tracked_commit_fetch(
+            &parsed,
+            parsed.pkg_source_version.as_deref().unwrap(),
+        ));
+    }
+
+    #[test]
+    fn test_derived_full_commit_alias_still_needs_commit_fetch() {
+        let mut parsed = make_parsed_for_commit_test();
+        parsed.pkg_source_version_is_derived = true;
+        assert!(needs_tracked_commit_fetch(
+            &parsed,
+            "259251e6f1c2d5c98081a43c6f66d9eb2989cfd8",
+        ));
+    }
+
+    #[test]
+    fn test_literal_full_commit_needs_commit_fetch() {
+        let parsed = make_parsed_for_commit_test();
+        assert!(needs_tracked_commit_fetch(
+            &parsed,
+            "fb35a98d38fd88b405a57de72f762edcbee7bf51",
+        ));
+        assert!(!needs_tracked_commit_fetch(&parsed, "xkbcommon-1.13.3"));
+    }
+
+    #[test]
+    fn test_github_commit_source_needs_commit_fetch() {
+        let mut parsed = make_parsed_for_commit_test();
+        parsed.source_type = SourceType::GitHubCommit {
+            owner: "o".to_string(),
+            repo: "r".to_string(),
+            commit: "abc".to_string(),
+        };
+        assert!(needs_tracked_commit_fetch(&parsed, "abc"));
+    }
+}

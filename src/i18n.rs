@@ -183,6 +183,14 @@ pub const HDR_HASH_STATUS: T = T("Hash Status", "哈希状态");
 pub const HASH_MISMATCH: T = T("⚠ MISMATCH", "⚠ 哈希不符");
 pub const HASH_OK: T = T("✓", "✓");
 pub const HASH_UNCHECKED: T = T("-", "-");
+pub const NOTE_PHANTOM_VERSION: T = T(
+    "PHANTOM VERSION: artifact does not exist upstream - Makefile is broken",
+    "幻影版本: artifact 在上游不存在, Makefile 已损坏",
+);
+pub const NOTE_MIRROR_COLLISION: T = T(
+    "PKG_SOURCE filename carries no package name - collides in mirror caches",
+    "PKG_SOURCE 文件名无包名前缀，镜像缓存跨包碰撞风险",
+);
 pub const SUMMARY_HASH_MISMATCH: T = T(
     "packages with PKG_HASH mismatch (possible tampering!):",
     "个包 PKG_HASH 不匹配（可能被篡改！）：",
