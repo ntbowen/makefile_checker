@@ -844,18 +844,32 @@ impl UpstreamChecker {
                 source_backend: "error".to_string(),
                 hash_mismatch: None,
                 write_pkg_version: None,
+                write_pkg_real_version: None,
+                introduce_real_version: None,
+                phantom_version: false,
                 write_pkg_source_version: None,
+                write_pkg_src_version: None,
                 write_pkg_source_date: None,
             write_pkg_git_short_commit: None,
+                latest_md5: None,
+                write_pkg_md5sum: None,
                 format_mismatch: false,
                 is_newer: false,
             },
         };
         // PKG_HASH verification: only when NOT outdated (current tarball)
         if info.is_outdated == Some(false) {
-            if let (Some(pkg_hash), Some(url)) = (&parsed.pkg_hash, &parsed.source_url) {
-                if let Some(fname) = &parsed.source_file {
-                    info.hash_mismatch = self.verify_hash(url, fname, pkg_hash).await.ok();
+            if let Some(pkg_hash) = &parsed.pkg_hash {
+                if let Ok((mismatch, digest)) = self.verify_hash(parsed, pkg_hash).await {
+                    info.hash_mismatch = Some(mismatch);
+                    // The verified digest describes the exact artifact at the
+                    // current version, which IS the latest version on this
+                    // path — surface it so a mismatch can actually be repaired
+                    // (backends without API digests, e.g. directory listings,
+                    // otherwise compute the correct hash and throw it away).
+                    if info.latest_hash_sha256.is_none() {
+                        info.latest_hash_sha256 = Some(digest);
+                    }
                 }
             }
         }
@@ -4525,81 +4539,192 @@ impl UpstreamChecker {
     // ─────────────────────────── PKG_HASH verify ──────────────────────────
 
     /// Download tarball and verify SHA-256 against PKG_HASH.
-    /// Returns Ok(true) on mismatch, Ok(false) on match.
-    async fn verify_hash(&self, url: &str, fname: &str, expected_hash: &str) -> Result<bool> {
+    /// Returns Ok((mismatch, digest)): mismatch is true when the downloaded
+    /// artifact's digest differs from PKG_HASH; digest is always the computed
+    /// SHA-256 of the artifact that was actually downloaded.
+    async fn verify_hash(&self, parsed: &ParsedMakefile, expected_hash: &str) -> Result<(bool, String)> {
+        // Prefer OpenWrt's own download.pl so we follow the exact mirror fallback
+        // logic, retry behaviour and certificate handling used during compile.
+        if let Some(root) = find_openwrt_root(&parsed.path) {
+            match self.verify_hash_with_openwrt(parsed, expected_hash, &root).await {
+                Ok(pair) => return Ok(pair),
+                Err(e) => {
+                    eprintln!(
+                        "  OpenWrt download.pl verify failed for {} ({}), falling back to direct HTTP",
+                        parsed.pkg_name, e
+                    );
+                }
+            }
+        }
+
+        // Fallback: try each expanded source URL directly.
         use sha2::{Digest, Sha256};
-        let full_url = if url.ends_with('/') {
-            format!("{}{}", url, fname)
-        } else {
-            format!("{}/{}", url, fname)
-        };
+        let fname = parsed.source_file.as_deref()
+            .ok_or_else(|| anyhow::anyhow!("PKG_SOURCE not set"))?;
+        for url in &parsed.source_urls {
+            let full_url = if url.ends_with('/') {
+                format!("{}{}", url, fname)
+            } else {
+                format!("{}/{}", url, fname)
+            };
+            let resp = match self.plain_client.get(&full_url).send().await {
+                Ok(r) => r,
+                Err(_) => continue,
+            };
+            if !resp.status().is_success() {
+                continue;
+            }
+            let bytes = match resp.bytes().await {
+                Ok(b) => b,
+                Err(_) => continue,
+            };
+            let mut hasher = Sha256::new();
+            hasher.update(&bytes);
+            let digest = format!("{:x}", hasher.finalize());
+            let expected = expected_hash.trim().to_lowercase();
+            let expected = expected.trim_start_matches("sha256:");
+            return Ok((digest != expected, digest));
+        }
+        Err(anyhow::anyhow!("no reachable source URL for hash verify"))
+    }
 
-        let bytes = self.plain_client
-            .get(&full_url)
-            .send().await.context("fetch tarball for hash check")?
-            .error_for_status().context("tarball HTTP error")?
-            .bytes().await.context("read tarball bytes")?;
+    async fn verify_hash_with_openwrt(
+        &self,
+        parsed: &ParsedMakefile,
+        expected_hash: &str,
+        root: &Path,
+    ) -> Result<(bool, String)> {
+        let temp_dir = tempfile::tempdir().context("create temp dir for download.pl")?;
+        let target = temp_dir.path();
+        let fname = parsed.source_file.as_deref()
+            .ok_or_else(|| anyhow::anyhow!("PKG_SOURCE not set"))?;
 
+        let mirrors = expanded_source_url_tokens(parsed);
+        if mirrors.is_empty() {
+            return Err(anyhow::anyhow!("PKG_SOURCE_URL empty"));
+        }
+
+        // Use "skip" as the hash so download.pl downloads the file even if it
+        // doesn't match.  We then compute the SHA-256 ourselves, avoiding a
+        // dependency on OpenWrt's `mkhash` tool while still using the same
+        // mirror fallback logic as a real compile.
+        let download_pl = root.join("scripts/download.pl");
+        let mut cmd = tokio::process::Command::new("perl");
+        cmd.arg(&download_pl)
+            .arg(target)
+            .arg(fname)
+            .arg("skip")
+            .arg(parsed.source_url_file.as_deref().unwrap_or(""));
+        for m in &mirrors {
+            cmd.arg(m);
+        }
+        cmd.env("TOPDIR", root.as_os_str())
+            .env("DOWNLOAD_CHECK_CERTIFICATE", "n");
+
+        let output = cmd.output().await.context("run download.pl")?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(anyhow::anyhow!("download.pl failed: {}", stderr));
+        }
+
+        let downloaded = target.join(fname);
+        if !downloaded.exists() {
+            return Err(anyhow::anyhow!("download.pl did not produce {}", fname));
+        }
+        let bytes = std::fs::read(&downloaded)
+            .with_context(|| format!("read downloaded {}", downloaded.display()))?;
+
+        use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();
         hasher.update(&bytes);
         let digest = format!("{:x}", hasher.finalize());
-
         let expected = expected_hash.trim().to_lowercase();
         let expected = expected.trim_start_matches("sha256:");
-        Ok(digest != expected)
+        Ok((digest != expected, digest))
     }
 
-    /// Download a source tarball from `url/fname`, compute its SHA-256, and
-    /// optionally save the file to `dl_path/<fname>` (skipping download if the
-    /// file already exists there).  Returns the hex-encoded SHA-256 digest.
-    pub async fn download_and_hash(
+    /// Download the latest upstream tarball using OpenWrt's `scripts/download.pl`
+    /// with the hash check disabled, then compute the SHA-256 of the file that
+    /// download.pl actually selected.  This follows the same mirror fallback
+    /// logic as a real compile.
+    ///
+    /// The mirror list and filename are reconstructed by temporarily overriding
+    /// `PKG_VERSION` (and optionally `PKG_SOURCE_VERSION`) in the Makefile's raw
+    /// variables and re-expanding `PKG_SOURCE_URL` / `PKG_SOURCE`.  This handles
+    /// arbitrary `$(subst ...)`, tag prefixes, and mirror macros generically.
+    pub async fn download_and_hash_openwrt(
         &self,
-        url: &str,
-        fname: &str,
+        parsed: &ParsedMakefile,
+        new_version: &str,
+        latest_tag: Option<&str>,
         dl_path: Option<&str>,
     ) -> Result<String> {
         use sha2::{Digest, Sha256};
 
-        // Check if URL is already a full file URL (ends with archive extension, optionally with ?)
-        let url_without_query = url.split('?').next().unwrap_or(url);
-        let is_full_file_url = url_without_query.ends_with(".tar.gz")
-            || url_without_query.ends_with(".tar.bz2")
-            || url_without_query.ends_with(".tar.xz")
-            || url_without_query.ends_with(".tgz")
-            || url_without_query.ends_with(".zip");
-
-        let full_url = if is_full_file_url {
-            // URL is already a complete download link (e.g., codeload or CPAN download_url)
-            url.to_string()
-        } else if url.ends_with('/') {
-            format!("{}{}", url, fname)
-        } else {
-            format!("{}/{}", url, fname)
-        };
-
-        // If dl_path is set and the file already exists, read from disk.
-        if let Some(dir) = dl_path {
-            let dest = std::path::Path::new(dir).join(fname);
-            if dest.exists() {
-                let bytes = std::fs::read(&dest)
-                    .with_context(|| format!("read cached tarball {}", dest.display()))?;
-                let mut hasher = Sha256::new();
-                hasher.update(&bytes);
-                return Ok(format!("{:x}", hasher.finalize()));
-            }
+        let vars = openwrt_overridden_vars(parsed, new_version, latest_tag);
+        let source_proto = crate::makefile_parser::expand_vars(
+            &vars.get("PKG_SOURCE_PROTO").cloned().unwrap_or_default(),
+            &vars,
+        );
+        if source_proto == "git" {
+            return self.download_and_hash_openwrt_git(parsed, new_version, latest_tag, dl_path).await;
         }
 
-        let bytes = self.plain_client
-            .get(&full_url)
-            .send().await.context("fetch upstream tarball")?
-            .error_for_status().context("upstream tarball HTTP error")?
-            .bytes().await.context("read tarball bytes")?;
+        let root = find_openwrt_root_for_download(&parsed.path, dl_path)
+            .ok_or_else(|| anyhow::anyhow!("OpenWrt root not found"))?;
 
-        // Save to dl_path if configured.
+        let source_url_raw = vars.get("PKG_SOURCE_URL").cloned().unwrap_or_default();
+        let source_url = crate::makefile_parser::expand_vars(&source_url_raw, &vars);
+        let mirrors: Vec<String> = source_url.split_whitespace().map(|s| s.to_string()).collect();
+        if mirrors.is_empty() {
+            return Err(anyhow::anyhow!("PKG_SOURCE_URL empty"));
+        }
+
+        // Re-expand the raw PKG_SOURCE expression.  parsed.source_file was
+        // already expanded with the old version, so expanding it again cannot
+        // pick up the overrides above.
+        let source_raw = vars.get("PKG_SOURCE")
+            .ok_or_else(|| anyhow::anyhow!("PKG_SOURCE not set"))?
+            .clone();
+        let fname = crate::makefile_parser::expand_vars(&source_raw, &vars);
+
+        let temp_dir = tempfile::tempdir().context("create temp dir for download.pl")?;
+        let target = temp_dir.path();
+
+        let source_url_file = vars.get("PKG_SOURCE_URL_FILE")
+            .map(|raw| crate::makefile_parser::expand_vars(raw, &vars))
+            .filter(|value| !value.is_empty())
+            .unwrap_or_default();
+
+        let download_pl = root.join("scripts/download.pl");
+        let mut cmd = tokio::process::Command::new("perl");
+        cmd.arg(&download_pl)
+            .arg(target)
+            .arg(&fname)
+            .arg("skip") // disable hash check; we compute the hash ourselves
+            .arg(&source_url_file);
+        for m in &mirrors {
+            cmd.arg(m);
+        }
+        cmd.env("TOPDIR", root.as_os_str())
+            .env("DOWNLOAD_CHECK_CERTIFICATE", "n");
+
+        let output = cmd.output().await.context("run download.pl for hash fetch")?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(anyhow::anyhow!("download.pl failed: {}", stderr));
+        }
+
+        let downloaded = target.join(&fname);
+        if !downloaded.exists() {
+            return Err(anyhow::anyhow!("download.pl did not produce {}", fname));
+        }
+        let bytes = std::fs::read(&downloaded)
+            .with_context(|| format!("read downloaded {}", downloaded.display()))?;
+
         if let Some(dir) = dl_path {
-            std::fs::create_dir_all(dir)
-                .with_context(|| format!("create dl dir {}", dir))?;
-            let dest = std::path::Path::new(dir).join(fname);
+            std::fs::create_dir_all(dir).context("create dl dir")?;
+            let dest = Path::new(dir).join(&fname);
             std::fs::write(&dest, &bytes)
                 .with_context(|| format!("write tarball to {}", dest.display()))?;
         }
