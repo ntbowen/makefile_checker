@@ -5695,7 +5695,15 @@ pub fn compare_versions(current: &str, latest: &str) -> bool {
 /// protocol packages have no single artifact URL to probe).
 fn current_artifact_url(parsed: &ParsedMakefile) -> Option<String> {
     let file = parsed.source_file.as_deref()?;
-    let base = parsed.source_urls.first()?;
+    // Use the RAW expanded PKG_SOURCE_URL tokens, not the normalised
+    // source_urls: the parser strips a trailing '?' for backend detection,
+    // but that '?' is load-bearing for codeload URLs — download.pl joins
+    // mirror + "/" + filename unconditionally, yielding "...?<LF>/<file>"
+    // which codeload serves because everything after '?' is a query string.
+    // Joining onto the stripped token instead produces ".../tag/<file>"
+    // (a bogus directory path → 404) and phantom detection would accuse a
+    // perfectly real artifact.
+    let base = expanded_source_url_tokens(parsed).into_iter().next()?;
     let base = base.trim_end_matches('/');
     Some(format!("{}/{}", base, file))
 }
@@ -6277,6 +6285,92 @@ mod tests {
                 "0c39256b8be0fc689f5c7bfdea1bc9f3fb1fd648468fd3cc6fd375e09ffb6f13",
             );
         }
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_integration_tailscale_stable_only() {
+        use crate::makefile_parser::parse_makefile;
+        use std::path::Path;
+        let path = Path::new("/home/zag/OpenWrt/package/zagwrt/master/packages/net/tailscale/Makefile");
+        if !path.exists() { return; }
+        let parsed = parse_makefile(path).unwrap().unwrap();
+        let cfg = crate::config::Config::load();
+        let checker = UpstreamChecker::new(cfg.github_token.as_deref(), 60, 1).unwrap();
+        // Stable-only policy: the bare lightweight v1.107.0-pre tag must be
+        // filtered, leaving the released v1.106.x line.
+        let rule = PkgRule { include_prerelease: false, ..PkgRule::default() };
+        let info = checker.check(&parsed, &rule).await;
+        eprintln!("tailscale(stable) latest={:?} tag={:?} outdated={:?} newer={} phantom={}",
+            info.latest_version, info.latest_tag, info.is_outdated, info.is_newer, info.phantom_version);
+        assert_eq!(info.latest_version.as_deref(), Some("1.106.8"));
+        assert_eq!(info.latest_tag.as_deref(), Some("v1.106.8"));
+        // Current 1.107.0-pre exists upstream (not phantom) but is newer than
+        // the stable line — must not downgrade silently.
+        assert!(info.is_newer);
+        assert!(!info.phantom_version);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_integration_tailscale_transformation_output() {
+        use crate::makefile_parser::parse_makefile;
+        use std::path::Path;
+        let path = Path::new("/home/zag/OpenWrt/package/zagwrt/master/packages/net/tailscale/Makefile");
+        if !path.exists() { return; }
+        let parsed = parse_makefile(path).unwrap().unwrap();
+        let cfg = crate::config::Config::load();
+        let checker = UpstreamChecker::new(cfg.github_token.as_deref(), 60, 1).unwrap();
+        let rule = PkgRule { include_prerelease: true, ..PkgRule::default() };
+        let info = checker.check(&parsed, &rule).await;
+        let Some((real_ver, chain)) = info.introduce_real_version.clone() else {
+            eprintln!("no transformation proposed");
+            return;
+        };
+        eprintln!("transform: real={} chain={}", real_ver, chain);
+        // Apply the structural transformation through the real updater funnel.
+        let dir = tempfile::tempdir().unwrap();
+        let copy = dir.path().join("Makefile");
+        std::fs::copy(path, &copy).unwrap();
+        let update = crate::makefile_updater::MakefileUpdate {
+            introduce_real_version: Some((real_ver.clone(), chain.clone())),
+            ..Default::default()
+        };
+        let ch = crate::makefile_updater::update_makefile(&copy, &update);
+        eprintln!("updater changes: {:?}", ch);
+        let out = std::fs::read_to_string(&copy).unwrap();
+        for line in out.lines().take(30) {
+            if line.contains("VERSION") || line.contains("BUILD_DIR") || line.contains("HASH") || line.contains("SOURCE") {
+                eprintln!("  {}", line);
+            }
+        }
+        assert!(out.contains("PKG_REAL_VERSION:=1.107.0-pre\n"));
+        assert!(out.contains("PKG_VERSION:=$(subst -pre,_pre,$(PKG_REAL_VERSION))"));
+        assert!(out.contains("PKG_SOURCE_URL:=https://codeload.github.com/tailscale/tailscale/tar.gz/v$(PKG_REAL_VERSION)?"));
+        assert!(out.contains("PKG_BUILD_DIR:=$(BUILD_DIR)/tailscale-$(PKG_REAL_VERSION)"));
+        // Artifact identity is untouched by the transformation: the original
+        // (correct) hash must survive verbatim.  Verified independently:
+        // codeload v1.107.0-pre SHA-256 d7985c8b..., top dir tailscale-1.107.0-pre/.
+        assert!(out.contains("PKG_HASH:=d7985c8b2fdb86f1b34d3d72c3ce31b3fcf2fa9e11bef303e068ef1cc3eb5378"));
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_integration_tailscale_apk_invalid() {
+        use crate::makefile_parser::parse_makefile;
+        use std::path::Path;
+        let path = Path::new("/home/zag/OpenWrt/package/zagwrt/master/packages/net/tailscale/Makefile");
+        if !path.exists() { return; }
+        let parsed = parse_makefile(path).unwrap().unwrap();
+        eprintln!("tailscale source_type={:?} hash={:?}", parsed.source_type, parsed.pkg_hash);
+        let cfg = crate::config::Config::load();
+        let checker = UpstreamChecker::new(cfg.github_token.as_deref(), 60, 1).unwrap();
+        let rule = PkgRule { include_prerelease: true, ..PkgRule::default() };
+        let info = checker.check(&parsed, &rule).await;
+        eprintln!("tailscale latest={:?} tag={:?} hash={:?} err={:?} phantom={:?} mismatch={:?} outdated={:?} write={:?} introduce={:?}",
+            info.latest_version, info.latest_tag, info.latest_hash_sha256, info.check_error,
+            info.phantom_version, info.hash_mismatch, info.is_outdated,
+            info.write_pkg_version, info.introduce_real_version);
     }
 
     #[tokio::test]
@@ -7491,18 +7585,29 @@ mod tests {
 
     #[test]
     fn test_current_artifact_url_join() {
+        // The probe must be driven by the RAW expanded PKG_SOURCE_URL tokens
+        // (what download.pl sees), never the normalised source_urls — the
+        // parser strips a trailing '?' that is load-bearing for codeload.
         let mut parsed = make_parsed("1.1.2");
         parsed.source_file = Some("yaml-1.1.2.tar.gz".to_string());
-        parsed.source_urls = vec!["https://pyyaml.org/download/libyaml/".to_string()];
+        parsed.raw_vars.insert(
+            "PKG_SOURCE_URL".to_string(),
+            "https://pyyaml.org/download/libyaml/".to_string(),
+        );
         assert_eq!(
             current_artifact_url(&parsed).as_deref(),
             Some("https://pyyaml.org/download/libyaml/yaml-1.1.2.tar.gz"),
         );
         // codeload ? form: filename becomes a query suffix, mirroring
-        // download.pl join semantics
+        // download.pl join semantics — even though the normalised
+        // source_urls entry has the '?' stripped.
         parsed.source_file = Some("libcap-ng-1.0.tar.gz".to_string());
-        parsed.source_urls = vec![
+        parsed.raw_vars.insert(
+            "PKG_SOURCE_URL".to_string(),
             "https://codeload.github.com/stevegrubb/libcap-ng/tar.gz/refs/tags/v1.0?".to_string(),
+        );
+        parsed.source_urls = vec![
+            "https://codeload.github.com/stevegrubb/libcap-ng/tar.gz/refs/tags/v1.0".to_string(),
         ];
         assert_eq!(
             current_artifact_url(&parsed).as_deref(),

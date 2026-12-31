@@ -53,6 +53,19 @@ source-type special cases:
 12. Turn every real-world bad sample into a deterministic fixture test first, then
     optionally keep a live ignored integration test. Do not encode one-off package
     hacks when the sample represents a reusable rule.
+13. Artifact URL reconstruction must replicate download.pl join semantics exactly:
+    mirror token + "/" + filename, unconditionally.  The parser strips trailing
+    '?' from PKG_SOURCE_URL for backend detection, but that '?' is load-bearing
+    for codeload URLs (everything after it is a query string codeload ignores).
+    Probe/download paths must use the RAW expanded tokens
+    (`expanded_source_url_tokens`), never the normalised source_urls — joining
+    onto a stripped codeload token yields ".../tag/<file>" (404) and caused a
+    phantom-version false positive on tailscale.
+14. A bare git tag is not a release.  tailscale tags v1.107.0-pre (lightweight,
+    no release object, no annotation) to open a development cycle while the
+    newest actual release is the annotated v1.106.8.  The include_prerelease
+    policy exists exactly for this: with it off, pre/rc tags are filtered and
+    the stable line surfaces.  upstream OpenWrt tracks the stable line.
 
 ## Known verification examples
 
@@ -150,6 +163,19 @@ source-type special cases:
   maintainer-fixed net/sing-box Makefile.  Also applied to 3proxy
   (`1.1.0-pre3` → `_pre3` split) as a repair of an up-to-date but
   unbuildable package — hash/artifact untouched, only structure rewritten.
+- `tailscale` phantom false positive (fixed): the probe URL was built from
+  the normalised source_urls (trailing '?' stripped) producing a bogus
+  ".../v1.107.0-pre/tailscale-...tar.gz" directory path → 404 → false phantom
+  accusation.  Fixed to use raw expanded tokens; see invariant 13.
+- `tailscale`: bare `-pre` suffix (no number) — `1.107.0-pre` is a real
+  upstream pre-release tag of the not-yet-released 1.107.0, newer than the
+  whole stable 1.106.x line.  The repair-path transformation fires on the
+  up-to-date but apk-invalid Makefile, subst chain
+  `$(subst -pre,_pre,$(PKG_REAL_VERSION))`; hash `d7985c8b...` verified
+  correct for codeload `v1.107.0-pre` (top dir `tailscale-1.107.0-pre/`), so
+  the transformation is purely structural.  Note: comparison correctly
+  treats `1.107.0-pre` as NEWER than `1.106.8` (prerelease of a higher
+  minor), and canonicalize turns bare `-pre` into semver `-pre.0`.
 - `libwebsockets`: codeload package with non-version tag noise
   (`valgrind-clean` sorts first in the tags API) — discovery must stay with
   version-shaped tags.  Correct codeload `v5.1.0` SHA-256
