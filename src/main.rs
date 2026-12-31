@@ -1,3 +1,4 @@
+mod apk_version;
 mod config;
 mod i18n;
 mod makefile_parser;

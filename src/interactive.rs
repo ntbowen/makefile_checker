@@ -947,17 +947,28 @@ async fn run_check(config: &Config, lang: Lang) -> Result<()> {
                         // For hash fetch we need a plain version to substitute into
                         // the URL/filename.  Use write_pkg_version (the safe Makefile
                         // value) — commit-tracked packages may have upstream_tarball_url to fetch.
-                        let new_version = match &info.write_pkg_version {
+                        let effective_write_version = info.write_pkg_version.clone()
+                            .or_else(|| info.write_pkg_real_version.clone())
+                            .or_else(|| info.introduce_real_version.as_ref().map(|(v, _)| v.clone()));
+                        let new_version = match &effective_write_version {
                             Some(v) => v,
                             None => {
-                                // Commit-tracked: check if upstream_tarball_url is available
-                                if info.upstream_tarball_url.is_none() {
-                                    // No tarball URL available, skip hash fetch
-                                    continue;
+                                // Literal PKG_SOURCE_VERSION packages put the tag in
+                                // write_pkg_source_version rather than write_pkg_version.
+                                // latest_version is still the plain upstream version needed
+                                // when re-expanding PKG_SOURCE_URL/PKG_SOURCE for hashing.
+                                if let Some(latest) = info.latest_version.as_deref() {
+                                    latest
+                                } else {
+                                    // Commit-tracked: check if upstream_tarball_url is available
+                                    if info.upstream_tarball_url.is_none() {
+                                        // No tarball URL available, skip hash fetch
+                                        continue;
+                                    }
+                                    // Use empty string as placeholder when version is not available
+                                    // (upstream_tarball_url will be used directly)
+                                    ""
                                 }
-                                // Use empty string as placeholder when version is not available
-                                // (upstream_tarball_url will be used directly)
-                                ""
                             }
                         };
 
@@ -1336,18 +1347,28 @@ async fn run_check(config: &Config, lang: Lang) -> Result<()> {
 
                             // Skip packages where we have nothing safe to write
                             if info.write_pkg_version.is_none()
+                                && info.write_pkg_src_version.is_none()
                                 && info.write_pkg_source_version.is_none()
+                                && info.write_pkg_git_short_commit.is_none()
+                                && info.write_pkg_real_version.is_none()
+                                && info.introduce_real_version.is_none()
                                 && commit_map.get(pkg.as_str()).is_none()
                             {
                                 println!(
                                     "  {}  {}",
-                                    format!("{:<35}", pkg).yellow(),
+                                    pad_end(pkg, update_pkg_width).yellow(),
                                     UPDATE_NOTHING.get(lang).dimmed()
                                 );
                                 continue;
                             }
 
-                            let new_hash = hash_map.get(pkg.as_str()).cloned();
+                            let mirror_key = format!("mirror:{}", pkg);
+                            let mirror_hash = hash_map.get(&mirror_key).cloned();
+                            let new_hash = if mirror_hash.is_some() {
+                                None
+                            } else {
+                                hash_map.get(pkg.as_str()).cloned()
+                            };
 
                             // Use commit from live fetch (if available) over the cached result
                             let write_sv = commit_map.get(pkg.as_str())
@@ -1356,9 +1377,15 @@ async fn run_check(config: &Config, lang: Lang) -> Result<()> {
 
                             let upd = MakefileUpdate {
                                 pkg_version: info.write_pkg_version.clone(),
+                                pkg_src_version: info.write_pkg_src_version.clone(),
                                 pkg_source_version: write_sv,
                                 pkg_source_date: info.write_pkg_source_date.clone(),
                                 pkg_hash: new_hash,
+                                pkg_git_short_commit: info.write_pkg_git_short_commit.clone(),
+                                pkg_md5sum: info.write_pkg_md5sum.clone(),
+                                pkg_mirror_hash: mirror_hash,
+                                pkg_real_version: info.write_pkg_real_version.clone(),
+                                introduce_real_version: info.introduce_real_version.clone(),
                             };
 
                             match update_makefile(path, &upd) {

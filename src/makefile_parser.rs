@@ -30,6 +30,23 @@ pub struct ParsedMakefile {
     /// auto-track.  False means PKG_SOURCE_VERSION is a literal and should
     /// be the target for version writes.
     pub pkg_source_version_is_derived: bool,
+    /// PKG_SRC_VERSION - upstream-facing version that differs in form from
+    /// PKG_VERSION (e.g. sqlite numeric encoding 3530400 for 3.53.4,
+    /// quickjs hyphenated date 2026-06-04 for dotted 2026.06.04, or an
+    /// independent upstream version like lua-bit32's 0.3).
+    pub pkg_src_version: Option<String>,
+    /// True when PKG_SRC_VERSION raw value contains $( or ${ — derived from
+    /// other variables; it auto-tracks and must not be written directly.
+    pub pkg_src_version_is_derived: bool,
+    /// PKG_REAL_VERSION - upstream-facing raw version used when PKG_VERSION
+    /// must be rewritten into apk-safe form (hyphens are invalid in apk
+    /// versions).  Present only in Makefiles that already use the split
+    /// pattern, e.g. sing-box / protobuf-compat.
+    pub pkg_real_version: Option<String>,
+    /// True when PKG_VERSION's raw value references PKG_REAL_VERSION — the
+    /// split pattern is in use and upstream version writes must target
+    /// PKG_REAL_VERSION, not PKG_VERSION.
+    pub pkg_version_derives_from_real: bool,
     pub source_type: SourceType,
     pub raw_vars: HashMap<String, String>,
 }
@@ -264,6 +281,18 @@ pub fn parse_makefile(path: &Path) -> Result<Option<ParsedMakefile>> {
         .unwrap_or(false);
     let pkg_source_version = pkg_source_version_raw
         .map(|v| expand_vars(&v, &vars));
+    let pkg_src_version_raw = vars.get("PKG_SRC_VERSION").cloned();
+    let pkg_src_version_is_derived = pkg_src_version_raw
+        .as_deref()
+        .map(|v| v.contains("$(") || v.contains("${"))
+        .unwrap_or(false);
+    let pkg_src_version = pkg_src_version_raw
+        .map(|v| expand_vars(&v, &vars));
+    let pkg_real_version = vars.get("PKG_REAL_VERSION").cloned()
+        .map(|v| expand_vars(&v, &vars));
+    let pkg_version_derives_from_real = pkg_real_version.is_some()
+        && (pkg_version_raw.contains("$(PKG_REAL_VERSION)")
+            || pkg_version_raw.contains("${PKG_REAL_VERSION}"));
 
     // Resolve PKG_SOURCE_URL: first expand the whole value (handles += concat),
     // then split on whitespace to get individual mirror URLs.
@@ -591,12 +620,106 @@ pub fn parse_makefile(path: &Path) -> Result<Option<ParsedMakefile>> {
         source_file,
         source_url_file,
         pkg_hash,
+        pkg_md5sum,
         pkg_source_date,
         pkg_source_version,
         pkg_source_version_is_derived,
+        pkg_src_version,
+        pkg_src_version_is_derived,
+        pkg_real_version,
+        pkg_version_derives_from_real,
         source_type,
         raw_vars: vars,
     }))
+}
+
+/// How PKG_SRC_VERSION is derived from PKG_VERSION.
+///
+/// OpenWrt packages use PKG_SRC_VERSION when the upstream-facing version
+/// differs in form from the human-readable PKG_VERSION:
+/// - sqlite: numeric encoding 3550000 for 3.55.0 (X*1000000+Y*10000+Z*100)
+/// - quickjs: hyphenated date 2026-06-04 for dotted 2026.06.04
+/// - lua-bit32: independent upstream version 0.3 vs meta-version 5.3.0
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SrcVersionTransform {
+    /// src version equals pkg_version verbatim
+    Identity,
+    /// src version is pkg_version with dots replaced by hyphens (quickjs)
+    DotToHyphen,
+    /// sqlite numeric amalgamation encoding X*1000000+Y*10000+Z*100
+    SqliteNumeric,
+    /// unrelated/independent upstream version (lua-bit32) — cannot be derived
+    /// from pkg_version; must be updated by hand or tracked as its own version
+    Independent,
+}
+
+/// Encode a dotted X.Y.Z version into sqlite's numeric amalgamation form.
+/// Returns None when the version is not exactly three numeric components.
+pub fn sqlite_encode_version(version: &str) -> Option<String> {
+    let parts: Vec<&str> = version.split('.').collect();
+    if parts.len() != 3 { return None; }
+    let x: u64 = parts[0].parse().ok()?;
+    let y: u64 = parts[1].parse().ok()?;
+    let z: u64 = parts[2].parse().ok()?;
+    if y >= 100 || z >= 100 { return None; }
+    Some((x * 1_000_000 + y * 10_000 + z * 100).to_string())
+}
+
+/// Decode sqlite's numeric amalgamation form back into dotted X.Y.Z.
+/// Returns None when the input is not a plausible sqlite-encoded number.
+pub fn sqlite_decode_version(digits: &str) -> Option<String> {
+    if digits.len() < 5 || digits.len() > 8 || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let v: u64 = digits.parse().ok()?;
+    let x = v / 1_000_000;
+    let y = (v % 1_000_000) / 10_000;
+    let z = (v % 10_000) / 100;
+    if x == 0 || y >= 100 || z >= 100 { return None; }
+    Some(format!("{}.{}.{}", x, y, z))
+}
+
+/// Detect how src_version relates to pkg_version.
+///
+/// When the Makefile is inconsistent (PKG_VERSION was bumped without updating
+/// PKG_SRC_VERSION — exactly the bug this checker exists to prevent), exact
+/// matching fails; in that case fall back to structural shape detection so the
+/// encoding can still be applied to future versions.
+pub fn detect_src_version_transform(pkg_version: &str, src_version: &str) -> SrcVersionTransform {
+    if src_version == pkg_version {
+        return SrcVersionTransform::Identity;
+    }
+    if pkg_version.contains('.') && src_version == pkg_version.replace('.', "-") {
+        return SrcVersionTransform::DotToHyphen;
+    }
+    if sqlite_encode_version(pkg_version).as_deref() == Some(src_version) {
+        return SrcVersionTransform::SqliteNumeric;
+    }
+    // Structural fallback for inconsistent Makefiles: pure-digit src whose
+    // decoded form is a valid dotted triple sharing the same major version.
+    if let Some(decoded) = sqlite_decode_version(src_version) {
+        let same_major = decoded.split('.').next() == pkg_version.split('.').next();
+        let pkg_is_triple = pkg_version.split('.').count() == 3
+            && pkg_version.split('.').all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+        if same_major && pkg_is_triple {
+            return SrcVersionTransform::SqliteNumeric;
+        }
+    }
+    SrcVersionTransform::Independent
+}
+
+/// Apply a transform to a new version. Returns None when the transform cannot
+/// be applied (Independent, or the new version does not fit the encoding).
+pub fn apply_src_version_transform(
+    transform: SrcVersionTransform,
+    new_version: &str,
+) -> Option<String> {
+    match transform {
+        SrcVersionTransform::Identity => Some(new_version.to_string()),
+        SrcVersionTransform::DotToHyphen => Some(new_version.replace('.', "-")),
+        SrcVersionTransform::SqliteNumeric => sqlite_encode_version(new_version),
+        SrcVersionTransform::Independent => None,
+    }
 }
 
 impl ParsedMakefile {
@@ -612,6 +735,16 @@ impl ParsedMakefile {
     /// For those cases the caller should use pkg_version directly and let the
     /// tag-template machinery handle prefix/suffix stripping.
     pub fn effective_version(&self) -> &str {
+        // When the REAL_VERSION/apk-safe split is in use, the upstream-facing
+        // version is PKG_REAL_VERSION — PKG_VERSION is the mangled apk-safe
+        // form and must never participate in upstream version comparison.
+        if self.pkg_version_derives_from_real {
+            if let Some(rv) = &self.pkg_real_version {
+                if !rv.is_empty() {
+                    return rv;
+                }
+            }
+        }
         if let Some(sv) = &self.pkg_source_version {
             let sv = sv.trim();
             if sv.is_empty() { return &self.pkg_version; }

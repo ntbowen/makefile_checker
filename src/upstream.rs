@@ -158,6 +158,602 @@ struct RepologyPackage {
     status: Option<String>,
 }
 
+/// Walk up from a package Makefile until we find an OpenWrt root containing
+/// `scripts/download.pl`.  This lets the checker reuse OpenWrt's own download
+/// logic so the hash comes from the exact same source as `make`.
+fn find_openwrt_root(makefile_path: &Path) -> Option<PathBuf> {
+    let mut dir = makefile_path.parent()?;
+    loop {
+        let probe = dir.join("scripts/download.pl");
+        if probe.is_file() {
+            return Some(dir.to_path_buf());
+        }
+        dir = dir.parent()?;
+    }
+}
+
+fn find_openwrt_root_for_download(makefile_path: &Path, dl_path: Option<&str>) -> Option<PathBuf> {
+    if let Some(root) = find_openwrt_root(makefile_path) {
+        return Some(root);
+    }
+    // Feed checkouts often live outside the OpenWrt build tree.  When the
+    // configured download directory is `<openwrt-root>/dl`, use its parent as
+    // the build root so download.pl is still available.
+    let dl = dl_path.map(Path::new)?;
+    let parent = dl.parent()?;
+    if parent.join("scripts/download.pl").is_file() {
+        Some(parent.to_path_buf())
+    } else {
+        None
+    }
+}
+
+/// Expand the raw `PKG_SOURCE_URL` value the same way Make would, returning
+/// the whitespace-separated token list (direct URLs and mirror macros such as
+/// `@GNU/...`) that OpenWrt's `scripts/download.pl` receives.
+fn expanded_source_url_tokens(parsed: &ParsedMakefile) -> Vec<String> {
+    let raw = parsed.raw_vars.get("PKG_SOURCE_URL").cloned().unwrap_or_default();
+    let expanded = crate::makefile_parser::expand_vars(&raw, &parsed.raw_vars);
+    expanded.split_whitespace().map(|s| s.to_string()).collect()
+}
+
+/// Build the variable set used when simulating how OpenWrt would download the
+/// latest source.  PKG_VERSION receives the plain upstream version while
+/// PKG_SOURCE_VERSION receives the exact upstream tag/ref when one is known.
+fn openwrt_overridden_vars(
+    parsed: &ParsedMakefile,
+    new_version: &str,
+    latest_tag: Option<&str>,
+) -> std::collections::HashMap<String, String> {
+    let mut vars = parsed.raw_vars.clone();
+    vars.insert("PKG_VERSION".to_string(), new_version.to_string());
+    if let Some(tag) = latest_tag {
+        vars.insert("PKG_SOURCE_VERSION".to_string(), tag.to_string());
+    }
+
+    // PKG_SRC_VERSION is an upstream-facing transformation of PKG_VERSION
+    // (sqlite numeric encoding, hyphenated dates).  It must never be
+    // overridden with the raw dotted version — apply the same transform.
+    let src_version_override: Option<String> = match (&parsed.pkg_src_version, parsed.pkg_src_version_is_derived) {
+        (Some(src), false) if !src.trim().is_empty() => {
+            use crate::makefile_parser::{apply_src_version_transform, detect_src_version_transform};
+            let transform = detect_src_version_transform(&parsed.pkg_version, src.trim());
+            apply_src_version_transform(transform, new_version)
+        }
+        _ => None,
+    };
+    if let Some(ref encoded) = src_version_override {
+        vars.insert("PKG_SRC_VERSION".to_string(), encoded.clone());
+    }
+
+    // Some packages use a secondary raw-version variable in the primary
+    // source URL/filename (for example luv's PKG_REAL_VERSION, while
+    // PKG_VERSION is a derived $(subst ...) expression).  Override those
+    // variables as well, but only when their current expanded value really
+    // participates in PKG_SOURCE_URL or PKG_SOURCE.  PKG_SOURCE_VERSION is
+    // handled separately above because it must remain the exact tag/ref.
+    let current_source_url = crate::makefile_parser::expand_vars(
+        &parsed.raw_vars.get("PKG_SOURCE_URL").cloned().unwrap_or_default(),
+        &parsed.raw_vars,
+    );
+    let current_source_file = crate::makefile_parser::expand_vars(
+        &parsed.raw_vars.get("PKG_SOURCE").cloned().unwrap_or_default(),
+        &parsed.raw_vars,
+    );
+    let current_source_text = format!("{}
+{}", current_source_url, current_source_file);
+    let secondary_overrides: Vec<String> = parsed.raw_vars
+        .iter()
+        .filter(|(name, _)| {
+            name.as_str() != "PKG_VERSION"
+                && name.as_str() != "PKG_SOURCE_VERSION"
+                && (name.as_str() != "PKG_SRC_VERSION" || src_version_override.is_none())
+                && name.contains("VERSION")
+        })
+        .filter_map(|(name, raw)| {
+            let value = crate::makefile_parser::expand_vars(raw, &parsed.raw_vars).trim().to_string();
+            if value.len() >= 2
+                && !value.contains("$(")
+                && value.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)
+                && current_source_text.contains(&value)
+            {
+                Some(name.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
+    for name in secondary_overrides {
+        vars.insert(name, new_version.to_string());
+    }
+
+    vars
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
+}
+
+async fn run_command_status(cmd: &mut tokio::process::Command, context: &str) -> Result<()> {
+    let output = cmd.output().await.with_context(|| format!("run {}", context))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        return Err(anyhow::anyhow!(
+            "{} failed (status {}): {}{}",
+            context,
+            output.status,
+            stderr,
+            stdout
+        ));
+    }
+    Ok(())
+}
+
+/// Return true for transport failures where retrying the same HTTPS request
+/// can plausibly succeed.  These are intentionally string-based because both
+/// reqwest and git surface TLS/EOF failures as unstructured error text.
+fn is_retriable_https_transport_error(err: &anyhow::Error) -> bool {
+    let msg = format!("{:#}", err).to_lowercase();
+    [
+        "tls handshake eof",
+        "tls connect error",
+        "unexpected eof",
+        "ssl routines",
+        "connection reset",
+        "connection timed out",
+        "operation timed out",
+        "timed out",
+        "temporary failure in name resolution",
+        "could not resolve host",
+        "failed to connect",
+        "client error (connect)",
+    ].iter().any(|needle| msg.contains(needle))
+}
+
+/// Return true for transient git object-transfer failures where retrying the
+/// clone can plausibly succeed.  Deterministic failures such as an unknown ref
+/// or invalid Makefile variables are intentionally not retried.
+fn is_retriable_git_mirror_error(err: &anyhow::Error) -> bool {
+    if is_retriable_https_transport_error(err) {
+        return true;
+    }
+    let msg = format!("{:#}", err).to_lowercase();
+    [
+        "rpc failed",
+        "transfer closed",
+        "curl 18",
+        "curl 28",
+        "curl 35",
+        "curl 55",
+        "curl 56",
+        "unexpected disconnect",
+        "early eof",
+        "index-pack failed",
+        "the remote end hung up unexpectedly",
+        "promisor",
+        "承诺者远程",
+    ].iter().any(|needle| msg.contains(needle))
+}
+
+/// Return the archive extension represented by a URL path or filename.
+///
+/// GitHub codeload URLs encode the format in the middle of the path
+/// (`/tar.gz/<ref>`), not in the final path segment, so they need special
+/// handling.  Query strings are ignored; OpenWrt uses a trailing `?` on
+/// codeload URLs as a sentinel when `download.pl` appends the local filename.
+pub(crate) fn archive_extension(url_or_name: &str) -> Option<&'static str> {
+    let clean = url_or_name.split('?').next().unwrap_or(url_or_name);
+    for (suffix, kind) in [
+        (".tar.gz", "tar.gz"),
+        (".tar.xz", "tar.xz"),
+        (".tar.bz2", "tar.bz2"),
+        (".tgz", "tgz"),
+        (".zip", "zip"),
+    ] {
+        if clean.ends_with(suffix) {
+            return Some(kind);
+        }
+    }
+    if clean.contains("/tar.gz/") {
+        return Some("tar.gz");
+    }
+    if clean.contains("/tar.xz/") {
+        return Some("tar.xz");
+    }
+    if clean.contains("/tar.bz2/") {
+        return Some("tar.bz2");
+    }
+    if clean.contains("/zip/") && clean.contains("codeload.github.com/") {
+        return Some("zip");
+    }
+    None
+}
+
+/// True when `url` itself identifies the downloadable archive and the local
+/// filename must not be appended as another path segment.
+fn is_direct_archive_download_url(url: &str) -> bool {
+    archive_extension(url).is_some()
+}
+
+fn resolve_download_url(url: &str, fname: &str) -> String {
+    if is_direct_archive_download_url(url) {
+        url.to_string()
+    } else if url.ends_with('/') {
+        format!("{}{}", url, fname)
+    } else {
+        format!("{}/{}", url, fname)
+    }
+}
+
+fn gitlab_current_archive_version(parsed: &ParsedMakefile, tag_template: &TagTemplate) -> Option<String> {
+    parsed.source_urls.iter().find_map(|url| {
+        let pos = url.find("/-/archive/")?;
+        let rest = &url[pos + "/-/archive/".len()..];
+        let ref_part = rest.split('/').next()?;
+        let version = extract_version_from_tag(ref_part, tag_template);
+        if version.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+            Some(version)
+        } else {
+            None
+        }
+    })
+}
+
+fn gitlab_archive_tarball_url(
+    host: &str,
+    owner: &str,
+    repo: &str,
+    tag_name: &str,
+    source_file: Option<&str>,
+    current_version: &str,
+    write_version: &str,
+) -> String {
+    let archive_fname = source_file
+        .map(|f| f.replace(current_version, write_version))
+        .unwrap_or_else(|| format!("{}-{}.tar.gz", repo, tag_name));
+    format!(
+        "https://{}/{}/{}/-/archive/{}/{}",
+        host, owner, repo, tag_name, archive_fname
+    )
+}
+
+/// Version-like variable values that actually participate in the primary
+/// source URL or filename.  This catches package-specific variables such as
+/// luv's PKG_REAL_VERSION while ignoring unrelated helper versions elsewhere
+/// in the Makefile.
+fn primary_source_version_values(parsed: &ParsedMakefile) -> Vec<String> {
+    let mut values = vec![
+        parsed.pkg_version.clone(),
+        parsed.effective_version().to_string(),
+    ];
+    let source_text = format!(
+        "{}
+{}",
+        parsed.source_urls.join(" "),
+        parsed.source_file.as_deref().unwrap_or("")
+    );
+    for (name, raw) in &parsed.raw_vars {
+        if !name.contains("VERSION") {
+            continue;
+        }
+        let value = crate::makefile_parser::expand_vars(raw, &parsed.raw_vars).trim().to_string();
+        if value.len() >= 2
+            && !value.contains("$(")
+            && value.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)
+            && source_text.contains(&value)
+        {
+            values.push(value);
+        }
+    }
+    values.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    values.dedup();
+    values
+}
+
+fn github_asset_candidate_versions(version: &str, tag_name: &str) -> Vec<String> {
+    let mut values = vec![
+        version.to_string(),
+        tag_name.trim_start_matches(['v', 'V']).to_string(),
+        version.replace('-', "."),
+        version.replace('.', "-"),
+    ];
+    values.retain(|v| !v.is_empty());
+    values.dedup();
+    values
+}
+
+fn filename_shape_prefixes(prefix: &str) -> Vec<String> {
+    let mut prefixes = vec![prefix.to_string()];
+    let mut current = prefix.to_string();
+    loop {
+        let trimmed = current.trim_end_matches(|c| matches!(c, '-' | '_' | '.'));
+        if trimmed.len() < 2 {
+            break;
+        }
+        let Some(idx) = trimmed.rfind(|c| matches!(c, '-' | '_' | '.')) else {
+            break;
+        };
+        let next = trimmed[..=idx].to_string();
+        if next == current {
+            break;
+        }
+        current = next;
+        if !prefixes.contains(&current) {
+            prefixes.push(current.clone());
+        }
+    }
+    prefixes
+}
+
+/// Build filename shape regexes for a source archive.  In addition to the
+/// exact prefix used by the old Makefile, progressively try shortened prefixes
+/// (`protobuf-cpp-` -> `protobuf-`).  Upstream projects occasionally drop a
+/// filename component when migrating release artifacts; exact matches still
+/// take priority because the shapes are returned in order.
+fn filename_shape_regexes(fname: &str, current_version: &str) -> Vec<regex::Regex> {
+    if current_version.is_empty() {
+        return Vec::new();
+    }
+    let Some(pos) = fname.find(current_version) else {
+        return Vec::new();
+    };
+    let prefix = &fname[..pos];
+    let suffix = &fname[pos + current_version.len()..];
+    let marker = "__MAKEFILE_CHECKER_VERSION__";
+
+    filename_shape_prefixes(prefix)
+        .iter()
+        .filter_map(|shape_prefix| {
+            let templated = format!("{}{}{}", shape_prefix, marker, suffix);
+            let escaped = regex::escape(&templated);
+            let body = escaped.replace(
+                &regex::escape(marker),
+                r"[A-Za-z0-9][A-Za-z0-9+._~-]*",
+            );
+            regex::Regex::new(&format!("^{}$", body)).ok()
+        })
+        .collect()
+}
+
+fn select_asset_by_shape(
+    assets: &[&GithubAsset],
+    shape: &regex::Regex,
+    version: &str,
+) -> Option<String> {
+    let mut matches: Vec<&GithubAsset> = assets
+        .iter()
+        .copied()
+        .filter(|a| shape.is_match(&a.name))
+        .collect();
+    if matches.is_empty() {
+        return None;
+    }
+    if matches.len() == 1 {
+        return Some(matches[0].browser_download_url.clone());
+    }
+
+    // Prefer assets containing the leading numeric run of the new version;
+    // this avoids unrelated compatibility or architecture files when the
+    // shape is broad.
+    let numeric_token: String = version
+        .split(|c: char| !c.is_ascii_digit())
+        .find(|part| !part.is_empty())
+        .unwrap_or("")
+        .to_string();
+    if !numeric_token.is_empty() {
+        let numeric: Vec<&GithubAsset> = matches
+            .iter()
+            .copied()
+            .filter(|a| a.name.contains(&numeric_token))
+            .collect();
+        if !numeric.is_empty() {
+            matches = numeric;
+        }
+    }
+    matches.sort_by_key(|a| (a.name.len(), a.name.clone()));
+    matches.first().map(|a| a.browser_download_url.clone())
+}
+
+fn github_asset_sha256(asset: &GithubAsset) -> Option<String> {
+    let digest = asset.digest.as_deref()?;
+    let hex = digest.strip_prefix("sha256:").unwrap_or(digest);
+    if hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(hex.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn github_release_asset_sha256_for_url(rel: &GithubRelease, url: &str) -> Option<String> {
+    rel.assets
+        .iter()
+        .find(|asset| asset.browser_download_url == url)
+        .and_then(github_asset_sha256)
+}
+
+fn allow_codeload_tag_fallback(uses_release_assets: bool) -> bool {
+    !uses_release_assets
+}
+
+/// Select the uploaded GitHub release asset corresponding to the Makefile's
+/// PKG_SOURCE.  Exact version interpolation is tried first; if upstream uses
+/// a non-mechanical suffix (for example smcroute's `3.0.0-dev` asset for the
+/// `3.0.0-rc2` release), fall back to matching the filename shape with the
+/// current version replaced by a version wildcard.
+fn select_github_release_asset_url(
+    rel: &GithubRelease,
+    parsed: &ParsedMakefile,
+    version: &str,
+) -> Option<String> {
+    let fname = parsed.source_file.as_deref()?;
+    let assets: Vec<&GithubAsset> = rel.assets
+        .iter()
+        .filter(|a| archive_extension(&a.name).is_some())
+        .collect();
+    if assets.is_empty() {
+        return None;
+    }
+
+    let current_versions = primary_source_version_values(parsed);
+    let new_versions = github_asset_candidate_versions(version, &rel.tag_name);
+
+    // First pass: exact filename after replacing each plausible current
+    // version spelling with each plausible upstream version spelling.
+    for current in &current_versions {
+        if !fname.contains(current) {
+            continue;
+        }
+        for new in &new_versions {
+            let candidate = fname.replace(current, new);
+            if let Some(asset) = assets.iter().find(|a| a.name == candidate) {
+                return Some(asset.browser_download_url.clone());
+            }
+        }
+    }
+
+    // Second pass: same filename shape, accepting non-mechanical version text.
+    // Exact old prefixes are tried before progressively shortened prefixes.
+    for current in &current_versions {
+        for shape in filename_shape_regexes(fname, current) {
+            if let Some(url) = select_asset_by_shape(&assets, &shape, version) {
+                return Some(url);
+            }
+        }
+    }
+
+    None
+}
+
+fn github_release_version_candidate(
+    r: &GithubRelease,
+    tag_template: &TagTemplate,
+    include_prerelease: bool,
+    current_version: &str,
+) -> Option<String> {
+    if r.draft || (!include_prerelease && (r.prerelease || is_prerelease_tag(&r.tag_name))) {
+        return None;
+    }
+    let v = extract_version_from_tag(&r.tag_name, tag_template);
+    if !v.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+        return None;
+    }
+    if !current_version.is_empty() && versions_format_incompatible(current_version, &v) {
+        return None;
+    }
+    Some(v)
+}
+
+fn select_github_release<'a>(
+    releases: &'a [GithubRelease],
+    tag_template: &TagTemplate,
+    include_prerelease: bool,
+    current_version: &str,
+) -> Option<&'a GithubRelease> {
+    releases
+        .iter()
+        .filter_map(|r| {
+            github_release_version_candidate(r, tag_template, include_prerelease, current_version)
+                .map(|version| (r, version))
+        })
+        .max_by(|(_, a), (_, b)| version_cmp(a, b))
+        .map(|(r, _)| r)
+}
+
+/// Select a release only when it carries an uploaded asset matching the
+/// Makefile's PKG_SOURCE shape.  This is important for packages such as llvm:
+/// `llvmorg-24-init` is a tag-like development milestone with only GitHub's
+/// autogenerated source archives, not the `llvm-project-*.src.tar.xz` asset
+/// that the Makefile downloads.
+fn select_github_release_with_source_asset<'a>(
+    releases: &'a [GithubRelease],
+    tag_template: &TagTemplate,
+    include_prerelease: bool,
+    parsed: &ParsedMakefile,
+) -> Option<&'a GithubRelease> {
+    releases
+        .iter()
+        .filter_map(|r| {
+            github_release_version_candidate(r, tag_template, include_prerelease, parsed.effective_version())
+                .and_then(|version| {
+                    select_github_release_asset_url(r, parsed, &version)
+                        .map(|_| (r, version))
+                })
+        })
+        .max_by(|(_, a), (_, b)| version_cmp(a, b))
+        .map(|(r, _)| r)
+}
+
+struct DirectoryListingArtifact {
+    version: String,
+    filename: String,
+    url: String,
+}
+
+fn exact_source_filename_version_regex(fname: &str, current_version: &str) -> Option<regex::Regex> {
+    if current_version.is_empty() {
+        return None;
+    }
+    let pos = fname.find(current_version)?;
+    let prefix = regex::escape(&fname[..pos]);
+    let suffix = regex::escape(&fname[pos + current_version.len()..]);
+    regex::Regex::new(&format!(
+        "^{}([A-Za-z0-9][A-Za-z0-9+._~-]*){}$",
+        prefix, suffix,
+    )).ok()
+}
+
+fn select_directory_listing_artifact(
+    html: &str,
+    base_url: &str,
+    parsed: &ParsedMakefile,
+) -> Option<DirectoryListingArtifact> {
+    let fname = parsed.source_file.as_deref()?;
+    let href_re = regex::Regex::new(r#"(?i)href\s*=\s*['"]([^'"]+)['"]"#).ok()?;
+    let base = url::Url::parse(base_url).ok()?;
+    let current_versions = primary_source_version_values(parsed);
+    let shapes: Vec<regex::Regex> = current_versions
+        .iter()
+        .filter_map(|current| exact_source_filename_version_regex(fname, current))
+        .collect();
+    if shapes.is_empty() {
+        return None;
+    }
+
+    let mut best: Option<DirectoryListingArtifact> = None;
+    for cap in href_re.captures_iter(html) {
+        let href = cap.get(1)?.as_str();
+        let clean_href = href.split(|c| c == '?' || c == '#').next().unwrap_or(href);
+        let filename = clean_href.rsplit('/').next().unwrap_or(clean_href);
+        if filename.is_empty() {
+            continue;
+        }
+        let version = shapes.iter().find_map(|shape| {
+            shape.captures(filename)
+                .and_then(|caps| caps.get(1).map(|m| m.as_str().to_string()))
+        });
+        let Some(version) = version else {
+            continue;
+        };
+        if !version.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+            continue;
+        }
+        let url = base.join(clean_href).ok()?.to_string();
+        let candidate = DirectoryListingArtifact {
+            version,
+            filename: filename.to_string(),
+            url,
+        };
+        let replace = best.as_ref()
+            .map(|old| version_cmp(&candidate.version, &old.version) == std::cmp::Ordering::Greater)
+            .unwrap_or(true);
+        if replace {
+            best = Some(candidate);
+        }
+    }
+    best
+}
+
 // ─────────────────────────── checker ──────────────────────────────────────
 
 pub struct UpstreamChecker {
@@ -1499,10 +2095,178 @@ impl UpstreamChecker {
                 // Disable auto-update: clear all write fields
                 info.write_pkg_version = None;
                 info.write_pkg_source_version = None;
+                info.write_pkg_src_version = None;
                 info.write_pkg_source_date = None;
             }
         }
+        self.derive_src_version_fields(&mut info, parsed);
+        self.derive_git_short_commit(&mut info, parsed);
+        self.derive_real_version_fields(&mut info, parsed);
         info
+    }
+
+    /// Route version writes through the apk-safety rules.
+    ///
+    /// apk parses the last `-` in a package version as the revision separator,
+    /// so upstream versions containing hyphens (`1.15.0-beta.6`, `38.0-rc1`)
+    /// cannot be written into PKG_VERSION verbatim — the package fails to
+    /// build with "package version is invalid".
+    ///
+    /// Two cases:
+    ///
+    /// A) The Makefile already uses the split pattern (PKG_VERSION derives
+    ///    from PKG_REAL_VERSION through a subst chain): redirect the write
+    ///    to PKG_REAL_VERSION; PKG_VERSION auto-tracks.
+    ///
+    /// B) Plain Makefile + apk-invalid upstream version: record a structural
+    ///    transformation instead of a literal write.  The updater inserts
+    ///    PKG_REAL_VERSION, turns PKG_VERSION into a subst chain and repoints
+    ///    upstream-facing references.  The transformation is also offered as
+    ///    a repair when the package is otherwise up-to-date but its current
+    ///    literal PKG_VERSION is itself apk-invalid — such a Makefile cannot
+    ///    build at all.
+    fn derive_real_version_fields(&self, info: &mut UpstreamInfo, parsed: &ParsedMakefile) {
+        use crate::apk_version::{apk_version_needs_transform, apk_version_subst_chain};
+
+        if parsed.pkg_version_derives_from_real {
+            if let Some(v) = info.write_pkg_version.take() {
+                info.write_pkg_real_version = Some(v);
+            }
+            return;
+        }
+
+        // Determine which raw upstream version needs the transformation:
+        // the version being written on a bump, or the current literal when
+        // it is itself invalid (build-breaking state worth repairing).
+        let target = if let Some(v) = info.write_pkg_version.clone() {
+            Some((v, true))
+        } else if info.check_error.is_none()
+            && !info.format_mismatch
+            && info.latest_version.is_some()
+            && apk_version_needs_transform(&parsed.pkg_version)
+        {
+            Some((parsed.pkg_version.clone(), false))
+        } else {
+            None
+        };
+
+        if let Some((ver, is_bump)) = target {
+            if apk_version_needs_transform(&ver) {
+                if let Some(chain) = apk_version_subst_chain(&ver) {
+                    info.introduce_real_version = Some((ver, chain));
+                    if is_bump {
+                        info.write_pkg_version = None;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Derive PKG_GIT_SHORT_COMMIT for packages that embed the release
+    /// commit into their binaries (dockerd, docker/cli, ...).
+    ///
+    /// The Makefile variable must correspond to the *peeled commit* of the
+    /// selected release tag — for annotated tags this is the commit the tag
+    /// object points to, never the tag object itself.  This matches the
+    /// semantics of the build-time verification in
+    /// `utils/dockerd/git-short-commit.sh` (`git fetch` the tag, check it out,
+    /// `git rev-parse --short=7 HEAD`).  The GitHub tags API already reports
+    /// the peeled commit, so `info.latest_commit` is the authoritative source.
+    ///
+    /// Like PKG_SRC_VERSION repair, a stale value is fixed even when the
+    /// package version itself is not outdated.
+    fn derive_git_short_commit(&self, info: &mut UpstreamInfo, parsed: &ParsedMakefile) {
+        let raw = match parsed.raw_vars.get("PKG_GIT_SHORT_COMMIT") {
+            Some(v) => v.trim().to_string(),
+            None => return,
+        };
+        // Derived values auto-track and must not be written directly.
+        if raw.contains("$(") || raw.contains("${") {
+            return;
+        }
+        // Strip any inline comment the raw parser may have kept.
+        let current = raw.split_whitespace().next().unwrap_or("");
+        let commit = match &info.latest_commit {
+            Some(c) if c.len() >= 7 => c.clone(),
+            _ => return,
+        };
+        let short = commit[..7].to_string();
+        if current != short {
+            info.write_pkg_git_short_commit = Some(short);
+        }
+    }
+
+    /// Derive PKG_SRC_VERSION write values and encoded-artifact URLs for
+    /// packages whose upstream-facing version is a transformation of
+    /// PKG_VERSION (sqlite numeric encoding, hyphenated dates, ...).
+    ///
+    /// Two distinct situations are handled:
+    ///
+    /// A) Version bump: write_pkg_version is set — the new src version is the
+    ///    transform applied to the NEW version.
+    /// B) Version unchanged but Makefile inconsistent (PKG_VERSION was bumped
+    ///    in the past without updating PKG_SRC_VERSION — the exact bug this
+    ///    rule exists to prevent): repair the src version to the transform of
+    ///    the CURRENT version.
+    ///
+    /// In both cases the artifact URL is (re)built by substituting the src
+    /// version inside the declared PKG_SOURCE filename, so the hash always
+    /// comes from the exact artifact the Makefile will reference after the
+    /// update. Independent src versions (lua-bit32) cannot be derived and are
+    /// left untouched.
+    fn derive_src_version_fields(&self, info: &mut UpstreamInfo, parsed: &ParsedMakefile) {
+        use crate::makefile_parser::{
+            apply_src_version_transform, detect_src_version_transform, SrcVersionTransform,
+        };
+        let src = match (&parsed.pkg_src_version, parsed.pkg_src_version_is_derived) {
+            (Some(s), false) if !s.trim().is_empty() => s.trim().to_string(),
+            _ => return,
+        };
+        let transform = detect_src_version_transform(&parsed.pkg_version, &src);
+        if transform == SrcVersionTransform::Independent {
+            // Cannot derive from pkg_version; updating PKG_VERSION alone would
+            // re-create the inconsistency, so leave everything untouched.
+            return;
+        }
+
+        let new_src = if let Some(new_ver) = info.write_pkg_version.clone() {
+            apply_src_version_transform(transform, &new_ver)
+        } else {
+            // Repair case: only when the current src disagrees with the
+            // transform of the current version.
+            match apply_src_version_transform(transform, &parsed.pkg_version) {
+                Some(expected) if expected != src => Some(expected),
+                _ => None,
+            }
+        };
+
+        let effective_src = match new_src {
+            Some(ns) => {
+                info.write_pkg_src_version = Some(ns.clone());
+                ns
+            }
+            None => src.clone(),
+        };
+
+        // (Re)build the artifact URL by substituting the src version inside
+        // the declared PKG_SOURCE filename.  Only applies when the filename
+        // literally contains the current src version string.
+        if let Some(source_file) = &parsed.source_file {
+            if source_file.contains(&src) {
+                let new_file = source_file.replacen(&src, &effective_src, 1);
+                let needs_url = info.upstream_tarball_url.is_none()
+                    || info.upstream_tarball_url.as_deref()
+                        .map(|u| u.contains(&src))
+                        .unwrap_or(false);
+                if needs_url {
+                    if let Some(base) = parsed.source_urls.first() {
+                        let base = base.trim_end_matches('/');
+                        info.upstream_tarball_url =
+                            Some(format!("{}/{}", base, new_file));
+                    }
+                }
+            }
+        }
     }
 
     // ── GitHub API helper: sends request and converts 403/429 to diagnostic errors ──
@@ -4869,6 +5633,831 @@ mod tests {
         assert!(!is_prerelease_tag("20240101"));
         assert!(!is_prerelease_tag("2.38.1"));
     }
+
+    #[test]
+    fn test_gitlab_current_archive_version_uses_secondary_version_var_ref() {
+        let mut parsed = make_parsed("1.3.0.rc2");
+        parsed.source_urls = vec![
+            "https://gitlab.com/bogofilter/bogofilter/-/archive/bogofilter-1.3.0.rc1".to_string()
+        ];
+        let version = gitlab_current_archive_version(
+            &parsed,
+            &TagTemplate::Custom("bogofilter-${VERSION}".to_string()),
+        );
+        assert_eq!(version.as_deref(), Some("1.3.0.rc1"));
+    }
+
+    #[test]
+    fn test_gitlab_archive_tarball_url_uses_makefile_source_name() {
+        let url = gitlab_archive_tarball_url(
+            "gitlab.freedesktop.org",
+            "slirp",
+            "libslirp",
+            "v4.9.9",
+            Some("libslirp-v4.9.1.tar.gz"),
+            "4.9.1",
+            "4.9.9",
+        );
+        assert_eq!(
+            url,
+            "https://gitlab.freedesktop.org/slirp/libslirp/-/archive/v4.9.9/libslirp-v4.9.9.tar.gz"
+        );
+    }
+
+    #[test]
+    fn test_release_asset_packages_never_fall_back_to_codeload_tags() {
+        assert!(!allow_codeload_tag_fallback(true));
+        assert!(allow_codeload_tag_fallback(false));
+    }
+
+    #[test]
+    fn test_directory_listing_selects_exact_source_shape_and_extension() {
+        let mut parsed = make_parsed("3.8");
+        parsed.pkg_name = "parted".to_string();
+        parsed.source_file = Some("parted-3.8.tar.xz".to_string());
+        parsed.source_urls = vec!["https://ftp.gnu.org/gnu/parted/".to_string()];
+        let html = r#"
+            <a href="../">Parent Directory</a>
+            <a href="parted-3.7.tar.xz">parted-3.7.tar.xz</a>
+            <a href="parted-3.8.tar.xz">parted-3.8.tar.xz</a>
+            <a href="parted-3.8.tar.xz.sig">parted-3.8.tar.xz.sig</a>
+        "#;
+        let selected = select_directory_listing_artifact(
+            html,
+            "https://ftp.gnu.org/gnu/parted/",
+            &parsed,
+        ).expect("parted artifact");
+        assert_eq!(selected.version, "3.8");
+        assert_eq!(selected.filename, "parted-3.8.tar.xz");
+        assert_eq!(selected.url, "https://ftp.gnu.org/gnu/parted/parted-3.8.tar.xz");
+    }
+
+    #[test]
+    fn test_directory_listing_does_not_substitute_other_archive_extensions() {
+        let mut parsed = make_parsed("3.8");
+        parsed.pkg_name = "parted".to_string();
+        parsed.source_file = Some("parted-3.8.tar.xz".to_string());
+        parsed.source_urls = vec!["https://ftp.gnu.org/gnu/parted/".to_string()];
+        let html = r#"
+            <a href="parted-3.8.tar.gz">parted-3.8.tar.gz</a>
+            <a href="parted-3.8.tar.xz.sig">parted-3.8.tar.xz.sig</a>
+        "#;
+        assert!(select_directory_listing_artifact(
+            html,
+            "https://ftp.gnu.org/gnu/parted/",
+            &parsed,
+        ).is_none());
+    }
+
+    #[test]
+    fn test_zstd_exact_gzip_release_asset_selection_among_sidecar_files() {
+        let mut parsed = make_parsed("1.6.0");
+        parsed.pkg_name = "zstd".to_string();
+        parsed.source_file = Some("zstd-1.6.0.tar.gz".to_string());
+        parsed.source_urls = vec![
+            "https://github.com/facebook/zstd/releases/download/v1.6.0".to_string(),
+        ];
+        let mut gz = github_asset("zstd-1.6.0.tar.gz");
+        gz.digest = Some("sha256:2ba599ae2a257976278e7e71e998433a387bfd18aa7b78678229fd5d84f5e9b8".to_string());
+        let rel = GithubRelease {
+            tag_name: "v1.6.0".to_string(),
+            draft: false,
+            prerelease: false,
+            tarball_url: None,
+            assets: vec![
+                gz,
+                github_asset("zstd-1.6.0.tar.gz.sha256"),
+                github_asset("zstd-1.6.0.tar.gz.sig"),
+                github_asset("zstd-1.6.0.tar.zst"),
+                github_asset("zstd-v1.6.0-win64.zip"),
+            ],
+        };
+        let url = select_github_release_asset_url(&rel, &parsed, "1.6.0")
+            .expect("exact zstd gzip release asset");
+        assert!(url.ends_with("/zstd-1.6.0.tar.gz"));
+        assert!(!url.ends_with(".sha256"));
+        assert!(!url.ends_with(".sig"));
+        assert!(!url.ends_with(".zip"));
+        assert_eq!(
+            github_release_asset_sha256_for_url(&rel, &url).as_deref(),
+            Some("2ba599ae2a257976278e7e71e998433a387bfd18aa7b78678229fd5d84f5e9b8"),
+        );
+    }
+
+    #[test]
+    fn test_openwrt_overridden_vars_encodes_sqlite_src_version() {
+        let mut parsed = make_parsed("3.55.0");
+        parsed.pkg_name = "sqlite".to_string();
+        parsed.pkg_src_version = Some("3530400".to_string());
+        parsed.raw_vars.insert("PKG_NAME".to_string(), "sqlite".to_string());
+        parsed.raw_vars.insert("PKG_VERSION".to_string(), "3.55.0".to_string());
+        parsed.raw_vars.insert("PKG_SRC_VERSION".to_string(), "3530400".to_string());
+        parsed.raw_vars.insert(
+            "PKG_SOURCE".to_string(),
+            "$(PKG_NAME)-autoconf-$(PKG_SRC_VERSION).tar.gz".to_string(),
+        );
+        parsed.raw_vars.insert(
+            "PKG_SOURCE_URL".to_string(),
+            "https://www.sqlite.org/2026/".to_string(),
+        );
+        let vars = openwrt_overridden_vars(&parsed, "3.56.0", None);
+        assert_eq!(vars.get("PKG_SRC_VERSION").map(|s| s.as_str()), Some("3560000"));
+        assert_eq!(vars.get("PKG_VERSION").map(|s| s.as_str()), Some("3.56.0"));
+        // The re-expanded filename must carry the encoded version, never the
+        // raw dotted one.
+        let fname = crate::makefile_parser::expand_vars(
+            vars.get("PKG_SOURCE").unwrap(),
+            &vars,
+        );
+        assert_eq!(fname, "sqlite-autoconf-3560000.tar.gz");
+    }
+
+    #[test]
+    fn test_derive_src_version_fields_repairs_inconsistent_sqlite() {
+        let mut parsed = make_parsed("3.55.0");
+        parsed.pkg_name = "sqlite".to_string();
+        parsed.pkg_src_version = Some("3530400".to_string());
+        parsed.source_file = Some("sqlite-autoconf-3530400.tar.gz".to_string());
+        parsed.source_urls = vec!["https://www.sqlite.org/2026/".to_string()];
+        let checker = UpstreamChecker::new(None, 30, 0).unwrap();
+        // No version bump: write_pkg_version is None.  The inconsistent src
+        // version must still be repaired and the artifact URL constructed.
+        let mut info = make_info("3.55.0", "3.55.0");
+        info.write_pkg_version = None;
+        info.upstream_tarball_url = None;
+        checker.derive_src_version_fields(&mut info, &parsed);
+        assert_eq!(info.write_pkg_src_version.as_deref(), Some("3550000"));
+        assert_eq!(
+            info.upstream_tarball_url.as_deref(),
+            Some("https://www.sqlite.org/2026/sqlite-autoconf-3550000.tar.gz"),
+        );
+    }
+
+    #[test]
+    fn test_derive_src_version_fields_on_version_bump() {
+        let mut parsed = make_parsed("3.55.0");
+        parsed.pkg_name = "sqlite".to_string();
+        parsed.pkg_src_version = Some("3550000".to_string());
+        parsed.source_file = Some("sqlite-autoconf-3550000.tar.gz".to_string());
+        parsed.source_urls = vec!["https://www.sqlite.org/2026/".to_string()];
+        let checker = UpstreamChecker::new(None, 30, 0).unwrap();
+        let mut info = make_info("3.55.0", "3.56.0");
+        info.upstream_tarball_url = None;
+        checker.derive_src_version_fields(&mut info, &parsed);
+        assert_eq!(info.write_pkg_src_version.as_deref(), Some("3560000"));
+        assert_eq!(
+            info.upstream_tarball_url.as_deref(),
+            Some("https://www.sqlite.org/2026/sqlite-autoconf-3560000.tar.gz"),
+        );
+    }
+
+    #[test]
+    fn test_current_artifact_url_join() {
+        let mut parsed = make_parsed("1.1.2");
+        parsed.source_file = Some("yaml-1.1.2.tar.gz".to_string());
+        parsed.source_urls = vec!["https://pyyaml.org/download/libyaml/".to_string()];
+        assert_eq!(
+            current_artifact_url(&parsed).as_deref(),
+            Some("https://pyyaml.org/download/libyaml/yaml-1.1.2.tar.gz"),
+        );
+        // codeload ? form: filename becomes a query suffix, mirroring
+        // download.pl join semantics
+        parsed.source_file = Some("libcap-ng-1.0.tar.gz".to_string());
+        parsed.source_urls = vec![
+            "https://codeload.github.com/stevegrubb/libcap-ng/tar.gz/refs/tags/v1.0?".to_string(),
+        ];
+        assert_eq!(
+            current_artifact_url(&parsed).as_deref(),
+            Some("https://codeload.github.com/stevegrubb/libcap-ng/tar.gz/refs/tags/v1.0?/libcap-ng-1.0.tar.gz"),
+        );
+        // git-protocol packages have no single artifact URL
+        parsed.source_file = None;
+        assert_eq!(current_artifact_url(&parsed), None);
+    }
+
+    #[test]
+    fn test_derive_real_version_introduces_split_for_hyphenated_version() {
+        // Plain Makefile + apk-invalid upstream version: the write must be
+        // converted into a structural transformation, never a literal write.
+        let parsed = make_parsed("1.14.0");
+        let checker = UpstreamChecker::new(None, 30, 0).unwrap();
+        let mut info = make_info("1.14.0", "1.15.0-beta.6");
+        checker.derive_real_version_fields(&mut info, &parsed);
+        assert_eq!(info.write_pkg_version, None);
+        assert_eq!(info.write_pkg_real_version, None);
+        let (real, chain) = info.introduce_real_version.expect("transformation");
+        assert_eq!(real, "1.15.0-beta.6");
+        assert_eq!(chain, "$(subst -beta.,_beta,$(PKG_REAL_VERSION))");
+    }
+
+    #[test]
+    fn test_derive_real_version_redirects_write_when_pattern_exists() {
+        // Makefile already split: write targets PKG_REAL_VERSION.
+        let mut parsed = make_parsed("1.15.0_beta5");
+        parsed.pkg_real_version = Some("1.15.0-beta.5".to_string());
+        parsed.pkg_version_derives_from_real = true;
+        let checker = UpstreamChecker::new(None, 30, 0).unwrap();
+        let mut info = make_info("1.15.0-beta.5", "1.15.0-beta.6");
+        checker.derive_real_version_fields(&mut info, &parsed);
+        assert_eq!(info.write_pkg_version, None);
+        assert_eq!(info.write_pkg_real_version.as_deref(), Some("1.15.0-beta.6"));
+        assert!(info.introduce_real_version.is_none());
+    }
+
+    #[test]
+    fn test_derive_real_version_clean_version_unaffected() {
+        // apk-safe versions keep the plain write path.
+        let parsed = make_parsed("2.6.1");
+        let checker = UpstreamChecker::new(None, 30, 0).unwrap();
+        let mut info = make_info("2.6.1", "2.6.2");
+        checker.derive_real_version_fields(&mut info, &parsed);
+        assert_eq!(info.write_pkg_version.as_deref(), Some("2.6.2"));
+        assert!(info.introduce_real_version.is_none());
+        assert!(info.write_pkg_real_version.is_none());
+    }
+
+    #[test]
+    fn test_derive_real_version_repairs_unbuildable_current_version() {
+        // Package is up-to-date but its literal PKG_VERSION is itself
+        // apk-invalid — the Makefile cannot build at all.  The split must
+        // still be introduced as a repair.
+        let parsed = make_parsed("1.15.0-beta.6");
+        let checker = UpstreamChecker::new(None, 30, 0).unwrap();
+        let mut info = make_info("1.15.0-beta.6", "1.15.0-beta.6");
+        info.write_pkg_version = None;
+        info.is_outdated = Some(false);
+        checker.derive_real_version_fields(&mut info, &parsed);
+        let (real, _) = info.introduce_real_version.expect("repair transformation");
+        assert_eq!(real, "1.15.0-beta.6");
+        assert_eq!(info.write_pkg_version, None);
+    }
+
+    #[test]
+    fn test_derive_src_version_fields_leaves_independent_untouched() {
+        let mut parsed = make_parsed("5.3.0");
+        parsed.pkg_name = "lua-bit32".to_string();
+        parsed.pkg_src_version = Some("0.3".to_string());
+        parsed.source_file = Some("lua-bit32-5.3.0.tar.gz".to_string());
+        let checker = UpstreamChecker::new(None, 30, 0).unwrap();
+        let mut info = make_info("5.3.0", "5.3.1");
+        checker.derive_src_version_fields(&mut info, &parsed);
+        // lua-bit32's src version is independent and cannot be derived from
+        // pkg_version — writing anything would corrupt the Makefile.
+        assert_eq!(info.write_pkg_src_version, None);
+    }
+
+    #[test]
+    fn test_derive_src_version_fields_quickjs_dot_to_hyphen() {
+        let mut parsed = make_parsed("2026.06.04");
+        parsed.pkg_name = "quickjs".to_string();
+        parsed.pkg_src_version = Some("2026-06-04".to_string());
+        parsed.source_file = Some("quickjs-2026-06-04.tar.xz".to_string());
+        parsed.source_urls = vec!["https://bellard.org/quickjs/".to_string()];
+        let checker = UpstreamChecker::new(None, 30, 0).unwrap();
+        let mut info = make_info("2026.06.04", "2026.09.13");
+        info.upstream_tarball_url = None;
+        checker.derive_src_version_fields(&mut info, &parsed);
+        assert_eq!(info.write_pkg_src_version.as_deref(), Some("2026-09-13"));
+        assert_eq!(
+            info.upstream_tarball_url.as_deref(),
+            Some("https://bellard.org/quickjs/quickjs-2026-09-13.tar.xz"),
+        );
+    }
+
+    #[test]
+    fn test_libseccomp_exact_gzip_release_asset_selection_among_sha256sum_sidecars() {
+        let mut parsed = make_parsed("2.6.2");
+        parsed.pkg_name = "libseccomp".to_string();
+        parsed.source_file = Some("libseccomp-2.6.2.tar.gz".to_string());
+        parsed.source_urls = vec![
+            "https://github.com/seccomp/libseccomp/releases/download/v2.6.2/".to_string(),
+        ];
+        let mut gz = github_asset("libseccomp-2.6.2.tar.gz");
+        gz.digest = Some("sha256:6b845d352c6d7887d8d134c43d86850d40f5dcee11ad1675c18197ae4d869d42".to_string());
+        let rel = GithubRelease {
+            tag_name: "v2.6.2".to_string(),
+            draft: false,
+            prerelease: false,
+            tarball_url: None,
+            assets: vec![
+                gz,
+                github_asset("libseccomp-2.6.2.tar.gz.asc"),
+                github_asset("libseccomp-2.6.2.tar.gz.SHA256SUM"),
+                github_asset("libseccomp-2.6.2.tar.gz.SHA256SUM.asc"),
+            ],
+        };
+        let url = select_github_release_asset_url(&rel, &parsed, "2.6.2")
+            .expect("exact libseccomp gzip release asset");
+        assert!(url.ends_with("/libseccomp-2.6.2.tar.gz"));
+        assert!(!url.ends_with(".asc"));
+        assert!(!url.ends_with(".SHA256SUM"));
+        assert!(!url.ends_with(".SHA256SUM.asc"));
+        assert_eq!(
+            github_release_asset_sha256_for_url(&rel, &url).as_deref(),
+            Some("6b845d352c6d7887d8d134c43d86850d40f5dcee11ad1675c18197ae4d869d42"),
+        );
+    }
+
+    #[test]
+    fn test_derive_git_short_commit_repairs_stale_value() {
+        let mut parsed = make_parsed("29.10.2");
+        parsed.pkg_name = "dockerd".to_string();
+        parsed.raw_vars.insert(
+            "PKG_GIT_SHORT_COMMIT".to_string(),
+            "3ce5872 # SHA1 used within the docker executables".to_string(),
+        );
+        let checker = UpstreamChecker::new(None, 30, 0).unwrap();
+        let mut info = make_info("29.10.2", "29.10.2");
+        info.write_pkg_version = None;
+        // Peeled commit of the annotated tag docker-v29.10.2 (tags API form,
+        // truncated to 8 chars by the check paths).
+        info.latest_commit = Some("d47b4722".to_string());
+        checker.derive_git_short_commit(&mut info, &parsed);
+        assert_eq!(info.write_pkg_git_short_commit.as_deref(), Some("d47b472"));
+    }
+
+    #[test]
+    fn test_derive_git_short_commit_uses_peeled_commit_not_tag_object() {
+        // docker/cli v29.10.2: annotated tag object is 42ad5c95..., the peeled
+        // commit is 57d3ebd5....  The correct PKG_GIT_SHORT_COMMIT is the
+        // peeled commit prefix — never the tag object sha.
+        let mut parsed = make_parsed("29.10.2");
+        parsed.pkg_name = "docker".to_string();
+        parsed.raw_vars.insert(
+            "PKG_GIT_SHORT_COMMIT".to_string(),
+            "88096ef # SHA1 used within the docker executables".to_string(),
+        );
+        let checker = UpstreamChecker::new(None, 30, 0).unwrap();
+        let mut info = make_info("29.10.2", "29.10.2");
+        info.write_pkg_version = None;
+        info.latest_commit = Some("57d3ebd5".to_string());
+        checker.derive_git_short_commit(&mut info, &parsed);
+        assert_eq!(info.write_pkg_git_short_commit.as_deref(), Some("57d3ebd"));
+        assert_ne!(info.write_pkg_git_short_commit.as_deref(), Some("42ad5c9"));
+    }
+
+    #[test]
+    fn test_derive_git_short_commit_skips_correct_value() {
+        let mut parsed = make_parsed("29.10.2");
+        parsed.raw_vars.insert("PKG_GIT_SHORT_COMMIT".to_string(), "d47b472".to_string());
+        let checker = UpstreamChecker::new(None, 30, 0).unwrap();
+        let mut info = make_info("29.10.2", "29.10.2");
+        info.latest_commit = Some("d47b4722".to_string());
+        checker.derive_git_short_commit(&mut info, &parsed);
+        assert_eq!(info.write_pkg_git_short_commit, None);
+    }
+
+    #[test]
+    fn test_derive_git_short_commit_absent_variable_untouched() {
+        let parsed = make_parsed("2.4.4");
+        let checker = UpstreamChecker::new(None, 30, 0).unwrap();
+        let mut info = make_info("2.4.4", "2.4.4");
+        info.latest_commit = Some("abcdef12".to_string());
+        checker.derive_git_short_commit(&mut info, &parsed);
+        assert_eq!(info.write_pkg_git_short_commit, None);
+    }
+
+    #[test]
+    fn test_libsodium_exact_source_selection_rejects_mingw_variant() {
+        let mut parsed = make_parsed("1.0.23");
+        parsed.pkg_name = "libsodium".to_string();
+        parsed.source_file = Some("libsodium-1.0.23.tar.gz".to_string());
+        parsed.source_urls = vec![
+            "https://github.com/jedisct1/libsodium/releases/download/1.0.23-RELEASE".to_string(),
+        ];
+        let mut gz = github_asset("libsodium-1.0.23.tar.gz");
+        gz.digest = Some("sha256:7a43b97568d3a6b6dbfe1ccef8f13a7a0a04d8ec06499c0353014d5bfe47adf4".to_string());
+        let rel = GithubRelease {
+            tag_name: "1.0.23-RELEASE".to_string(),
+            draft: false,
+            prerelease: false,
+            tarball_url: None,
+            assets: vec![
+                github_asset("libsodium-1.0.23-mingw.tar.gz"),
+                github_asset("libsodium-1.0.23-mingw.tar.gz.minisig"),
+                github_asset("libsodium-1.0.23-msvc.zip"),
+                gz,
+                github_asset("libsodium-1.0.23.tar.gz.minisig"),
+                github_asset("libsodium-1.0.23.tar.gz.minisig2"),
+                github_asset("libsodium-1.0.23.tar.gz.sig"),
+            ],
+        };
+        let url = select_github_release_asset_url(&rel, &parsed, "1.0.23")
+            .expect("exact libsodium gzip release asset");
+        assert!(url.ends_with("/libsodium-1.0.23.tar.gz"));
+        assert!(!url.contains("mingw"));
+        assert!(!url.ends_with(".minisig"));
+        assert!(!url.ends_with(".minisig2"));
+        assert!(!url.ends_with(".sig"));
+        assert_eq!(
+            github_release_asset_sha256_for_url(&rel, &url).as_deref(),
+            Some("7a43b97568d3a6b6dbfe1ccef8f13a7a0a04d8ec06499c0353014d5bfe47adf4"),
+        );
+    }
+
+    #[test]
+    fn test_libjpeg_turbo_exact_source_selection_among_binary_installers() {
+        // libjpeg-turbo ships a dense binary-installer family sharing the
+        // exact libjpeg-X.Y.Z prefix: Windows .exe installers (gcc/vc,
+        // x86/x64/arm64), macOS .dmg (incl. libjpeg-turbo-ios-X.Y.Z.dmg with
+        // the version in the middle), plus .sig sidecars.  Exact PKG_SOURCE
+        // filename matching must pick the bare .tar.gz.
+        let mut parsed = make_parsed("3.2.2");
+        parsed.pkg_name = "libjpeg-turbo".to_string();
+        parsed.source_file = Some("libjpeg-turbo-3.2.2.tar.gz".to_string());
+        parsed.source_urls = vec![
+            "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.2.2".to_string(),
+        ];
+        let mut gz = github_asset("libjpeg-turbo-3.2.2.tar.gz");
+        gz.digest = Some("sha256:6d47c2b56790451c118a7a5d6a905c7a0f0ca51ba7adeaf5321f576d95ed385a".to_string());
+        let rel = GithubRelease {
+            tag_name: "3.2.2".to_string(),
+            draft: false,
+            prerelease: false,
+            tarball_url: None,
+            assets: vec![
+                github_asset("libjpeg-turbo-3.2.2-gcc-x64.exe"),
+                github_asset("libjpeg-turbo-3.2.2-gcc-x86.exe"),
+                github_asset("libjpeg-turbo-3.2.2-vc-arm64.exe"),
+                github_asset("libjpeg-turbo-3.2.2-vc-x64.exe"),
+                github_asset("libjpeg-turbo-3.2.2-vc-x86.exe"),
+                github_asset("libjpeg-turbo-3.2.2.dmg"),
+                gz,
+                github_asset("libjpeg-turbo-3.2.2.tar.gz.sig"),
+                github_asset("libjpeg-turbo-ios-3.2.2.dmg"),
+            ],
+        };
+        let url = select_github_release_asset_url(&rel, &parsed, "3.2.2")
+            .expect("exact libjpeg-turbo source release asset");
+        assert!(url.ends_with("/libjpeg-turbo-3.2.2.tar.gz"));
+        assert!(!url.ends_with(".exe"));
+        assert!(!url.ends_with(".dmg"));
+        assert!(!url.ends_with(".sig"));
+        assert!(!url.contains("ios"));
+        assert_eq!(
+            github_release_asset_sha256_for_url(&rel, &url).as_deref(),
+            Some("6d47c2b56790451c118a7a5d6a905c7a0f0ca51ba7adeaf5321f576d95ed385a"),
+        );
+    }
+
+    #[test]
+    fn test_shadow_exact_xz_release_asset_selection_among_src_variants() {
+        // shadow publishes a dense trap family in one release:
+        //   shadow-X.tar.xz / .tar.gz          (dist tarballs, two formats)
+        //   shadow-X_src.tar / _src.tar.gz     (different artifacts, same prefix!)
+        //   .asc sidecars for each
+        // Exact PKG_SOURCE filename matching must pick the .tar.xz and
+        // reject the _src variants that share the shadow-X prefix.
+        let mut parsed = make_parsed("4.21.1");
+        parsed.pkg_name = "shadow".to_string();
+        parsed.source_file = Some("shadow-4.21.1.tar.xz".to_string());
+        parsed.source_urls = vec![
+            "https://github.com/shadow-maint/shadow/releases/download/4.21.1".to_string(),
+        ];
+        let mut xz = github_asset("shadow-4.21.1.tar.xz");
+        xz.digest = Some("sha256:152995040083fff50aab77be76e674efe1dab32958e03deb37f8cbd06efb0e5a".to_string());
+        let mut wrong_src_gz = github_asset("shadow-4.21.1_src.tar.gz");
+        wrong_src_gz.digest = Some("sha256:d3ba5551669c22efd9e018ef34fa495213f79a71fb9df0437ab903039187ee35".to_string());
+        let rel = GithubRelease {
+            tag_name: "4.21.1".to_string(),
+            draft: false,
+            prerelease: false,
+            tarball_url: None,
+            assets: vec![
+                github_asset("shadow-4.21.1.tar.gz"),
+                github_asset("shadow-4.21.1.tar.gz.asc"),
+                xz,
+                github_asset("shadow-4.21.1.tar.xz.asc"),
+                github_asset("shadow-4.21.1_src.tar"),
+                github_asset("shadow-4.21.1_src.tar.asc"),
+                wrong_src_gz,
+                github_asset("shadow-4.21.1_src.tar.gz.asc"),
+            ],
+        };
+        let url = select_github_release_asset_url(&rel, &parsed, "4.21.1")
+            .expect("exact shadow xz release asset");
+        assert!(url.ends_with("/shadow-4.21.1.tar.xz"));
+        assert!(!url.contains("_src"));
+        assert!(!url.ends_with(".asc"));
+        assert!(!url.ends_with(".tar.gz"));
+        assert!(!url.ends_with(".tar"));
+        assert_eq!(
+            github_release_asset_sha256_for_url(&rel, &url).as_deref(),
+            Some("152995040083fff50aab77be76e674efe1dab32958e03deb37f8cbd06efb0e5a"),
+        );
+    }
+
+    #[test]
+    fn test_libpam_exact_xz_release_asset_selection_project_name_differs_from_pkg_name() {
+        // linux-pam: PKG_NAME is lowercase `libpam` but the release asset
+        // uses the upstream project capitalization `Linux-PAM`.  Selection
+        // must be driven by the exact PKG_SOURCE filename shape, never by
+        // matching PKG_NAME against asset names.
+        let mut parsed = make_parsed("1.7.4");
+        parsed.pkg_name = "libpam".to_string();
+        parsed.source_file = Some("Linux-PAM-1.7.4.tar.xz".to_string());
+        parsed.source_urls = vec![
+            "https://github.com/linux-pam/linux-pam/releases/download/v1.7.4".to_string(),
+        ];
+        let mut xz = github_asset("Linux-PAM-1.7.4.tar.xz");
+        xz.digest = Some("sha256:c343f85891c6fbdd039599612a63144a4c6ebc1b74cad7cfd1e49315d67c0ab2".to_string());
+        let rel = GithubRelease {
+            tag_name: "v1.7.4".to_string(),
+            draft: false,
+            prerelease: false,
+            tarball_url: None,
+            assets: vec![
+                xz,
+                github_asset("Linux-PAM-1.7.4.tar.xz.asc"),
+            ],
+        };
+        let url = select_github_release_asset_url(&rel, &parsed, "1.7.4")
+            .expect("exact Linux-PAM xz release asset");
+        assert!(url.ends_with("/Linux-PAM-1.7.4.tar.xz"));
+        assert!(!url.ends_with(".asc"));
+        assert_eq!(
+            github_release_asset_sha256_for_url(&rel, &url).as_deref(),
+            Some("c343f85891c6fbdd039599612a63144a4c6ebc1b74cad7cfd1e49315d67c0ab2"),
+        );
+    }
+
+    #[test]
+    fn test_expat_exact_gzip_release_asset_selection_among_five_formats() {
+        let mut parsed = make_parsed("2.11.0");
+        parsed.pkg_name = "expat".to_string();
+        parsed.source_file = Some("expat-2.11.0.tar.gz".to_string());
+        parsed.source_urls = vec![
+            "https://github.com/libexpat/libexpat/releases/download/R_2_11_0".to_string(),
+        ];
+        let mut gz = github_asset("expat-2.11.0.tar.gz");
+        gz.digest = Some("sha256:b3e3fcbb629e4d357a9cc0af5b146b85959bcf1cefe87e529d2c0a9234be737f".to_string());
+        let rel = GithubRelease {
+            tag_name: "R_2_11_0".to_string(),
+            draft: false,
+            prerelease: false,
+            tarball_url: None,
+            assets: vec![
+                github_asset("expat-2.11.0.tar.bz2"),
+                github_asset("expat-2.11.0.tar.bz2.asc"),
+                github_asset("expat-2.11.0.tar.bz3"),
+                github_asset("expat-2.11.0.tar.gz.asc"),
+                gz,
+                github_asset("expat-2.11.0.tar.lz"),
+                github_asset("expat-2.11.0.tar.xz"),
+                github_asset("expat-2.11.0.tar.xz.asc"),
+                github_asset("expat-win32bin-2.11.0.exe"),
+                github_asset("expat-win32bin-2.11.0.zip"),
+                github_asset("expat-win64bin-2.11.0.exe"),
+                github_asset("expat-win64bin-2.11.0.zip"),
+            ],
+        };
+        let url = select_github_release_asset_url(&rel, &parsed, "2.11.0")
+            .expect("exact expat gzip release asset");
+        assert!(url.ends_with("/expat-2.11.0.tar.gz"));
+        assert!(!url.ends_with(".asc"));
+        assert!(!url.ends_with(".exe"));
+        assert!(!url.ends_with(".zip"));
+        assert_eq!(
+            github_release_asset_sha256_for_url(&rel, &url).as_deref(),
+            Some("b3e3fcbb629e4d357a9cc0af5b146b85959bcf1cefe87e529d2c0a9234be737f"),
+        );
+    }
+
+    #[test]
+    fn test_libffi_exact_gzip_release_asset_selection_among_msvc_binaries() {
+        let mut parsed = make_parsed("3.8.3");
+        parsed.pkg_name = "libffi".to_string();
+        parsed.source_file = Some("libffi-3.8.3.tar.gz".to_string());
+        parsed.source_urls = vec![
+            "https://github.com/libffi/libffi/releases/download/v3.8.3".to_string(),
+        ];
+        let mut gz = github_asset("libffi-3.8.3.tar.gz");
+        gz.digest = Some("sha256:ec4eced49619165c5a18a66b00a0a501250e74eb1b0e7b6547c8beabf95a98e2".to_string());
+        let rel = GithubRelease {
+            tag_name: "v3.8.3".to_string(),
+            draft: false,
+            prerelease: false,
+            tarball_url: None,
+            assets: vec![
+                github_asset("libffi-3.8.3-arm64-msvc-binaries.zip"),
+                github_asset("libffi-3.8.3-x86-32bit-msvc-binaries.zip"),
+                github_asset("libffi-3.8.3-x86-64bit-msvc-binaries.zip"),
+                gz,
+            ],
+        };
+        let url = select_github_release_asset_url(&rel, &parsed, "3.8.3")
+            .expect("exact libffi gzip release asset");
+        assert!(url.ends_with("/libffi-3.8.3.tar.gz"));
+        assert!(!url.ends_with(".zip"));
+        assert_eq!(
+            github_release_asset_sha256_for_url(&rel, &url).as_deref(),
+            Some("ec4eced49619165c5a18a66b00a0a501250e74eb1b0e7b6547c8beabf95a98e2"),
+        );
+    }
+
+    #[test]
+    fn test_xz_exact_bzip2_release_asset_selection() {
+        let mut parsed = make_parsed("5.8.5");
+        parsed.pkg_name = "xz".to_string();
+        parsed.source_file = Some("xz-5.8.5.tar.bz2".to_string());
+        parsed.source_urls = vec![
+            "https://github.com/tukaani-project/xz/releases/download/v5.8.5".to_string(),
+            "@SF/lzmautils".to_string(),
+        ];
+        let mut bz2 = github_asset("xz-5.8.5.tar.bz2");
+        bz2.digest = Some("sha256:68510a9bfaf7ab6b76d2020dcbe1500d8d242b2f5fcb1402e18d31e3b8b58273".to_string());
+        let rel = GithubRelease {
+            tag_name: "v5.8.5".to_string(),
+            draft: false,
+            prerelease: false,
+            tarball_url: None,
+            assets: vec![
+                github_asset("xz-5.8.5.tar.gz"),
+                github_asset("xz-5.8.5.tar.xz"),
+                bz2,
+                github_asset("xz-5.8.5.tar.bz2.asc"),
+            ],
+        };
+        let url = select_github_release_asset_url(&rel, &parsed, "5.8.5")
+            .expect("exact xz bzip2 release asset");
+        assert!(url.ends_with("/xz-5.8.5.tar.bz2"));
+        assert!(!url.ends_with(".tar.gz"));
+        assert!(!url.ends_with(".tar.xz"));
+        assert_eq!(
+            github_release_asset_sha256_for_url(&rel, &url).as_deref(),
+            Some("68510a9bfaf7ab6b76d2020dcbe1500d8d242b2f5fcb1402e18d31e3b8b58273"),
+        );
+    }
+
+    #[test]
+    fn test_curl_exact_release_asset_selection_with_underscore_tag() {
+        let dir = tempfile::tempdir().unwrap();
+        let makefile = dir.path().join("Makefile");
+        std::fs::write(&makefile, r#"
+PKG_NAME:=curl
+PKG_VERSION:=8.24.0
+PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.xz
+PKG_SOURCE_URL:=https://github.com/curl/curl/releases/download/curl-$(subst .,_,$(PKG_VERSION))/     https://curl.se/download/
+PKG_HASH:=889729e3d720d3d50aecc11a7f28ad9a84d7eb32fa548e78f212640ac47f4932
+"#).unwrap();
+        let parsed = crate::makefile_parser::parse_makefile(&makefile).unwrap().unwrap();
+        assert!(parsed.source_urls[0].contains("/releases/download/"));
+
+        let mut xz = github_asset("curl-8.24.0.tar.xz");
+        xz.digest = Some("sha256:fc2186817a3966cc99567da5d7284bcd5ed0538d654a634f666ebeeeebe4b174".to_string());
+        let rel = GithubRelease {
+            tag_name: "curl-8_24_0".to_string(),
+            draft: false,
+            prerelease: false,
+            tarball_url: None,
+            assets: vec![
+                github_asset("curl-8.24.0.tar.bz2"),
+                github_asset("curl-8.24.0.tar.gz"),
+                xz,
+                github_asset("curl-8.24.0.tar.xz.asc"),
+            ],
+        };
+        let version = extract_version_from_tag(&rel.tag_name, &TagTemplate::Custom("curl-${VERSION}".to_string()));
+        assert_eq!(version, "8.24.0");
+        let url = select_github_release_asset_url(&rel, &parsed, &version)
+            .expect("exact curl release asset");
+        assert!(url.ends_with("/curl-8.24.0.tar.xz"));
+        assert_eq!(
+            github_release_asset_sha256_for_url(&rel, &url).as_deref(),
+            Some("fc2186817a3966cc99567da5d7284bcd5ed0538d654a634f666ebeeeebe4b174"),
+        );
+        assert!(select_github_release_with_source_asset(
+            &[rel], &TagTemplate::Custom("curl-${VERSION}".to_string()), true, &parsed,
+        ).is_some());
+    }
+
+    #[test]
+    fn test_nghttp2_exact_release_asset_selection() {
+        let mut parsed = make_parsed("1.72.0");
+        parsed.pkg_name = "nghttp2".to_string();
+        parsed.source_file = Some("nghttp2-1.72.0.tar.xz".to_string());
+        parsed.source_urls = vec![
+            "https://github.com/nghttp2/nghttp2/releases/download/v1.72.0".to_string(),
+        ];
+        let mut xz = github_asset("nghttp2-1.72.0.tar.xz");
+        xz.digest = Some("sha256:19c0d906518f5bdd83d15a682380c5feada51af719ba80060d0d8b770ee7ef6e".to_string());
+        let rel = GithubRelease {
+            tag_name: "v1.72.0".to_string(),
+            draft: false,
+            prerelease: false,
+            tarball_url: None,
+            assets: vec![
+                xz,
+                github_asset("nghttp2-1.72.0.tar.xz.asc"),
+                github_asset("nghttp2-1.72.0.tar.gz"),
+                github_asset("nghttp2-1.72.0.tar.bz2"),
+            ],
+        };
+        let url = select_github_release_asset_url(&rel, &parsed, "1.72.0")
+            .expect("exact nghttp2 asset");
+        assert!(url.ends_with("/nghttp2-1.72.0.tar.xz"));
+        assert_eq!(
+            github_release_asset_sha256_for_url(&rel, &url).as_deref(),
+            Some("19c0d906518f5bdd83d15a682380c5feada51af719ba80060d0d8b770ee7ef6e"),
+        );
+        assert!(select_github_release_with_source_asset(
+            &[rel], &TagTemplate::WithV, true, &parsed,
+        ).is_some());
+    }
+
+    #[test]
+    fn test_github_asset_sha256_digest_is_exposed() {
+        let mut asset = github_asset("nghttp2-1.72.0.tar.xz");
+        asset.digest = Some("sha256:19c0d906518f5bdd83d15a682380c5feada51af719ba80060d0d8b770ee7ef6e".to_string());
+        assert_eq!(
+            github_asset_sha256(&asset).as_deref(),
+            Some("19c0d906518f5bdd83d15a682380c5feada51af719ba80060d0d8b770ee7ef6e"),
+        );
+        asset.digest = Some("md5:43708a7f3e9172aa1dc2a7ac659e0499".to_string());
+        assert_eq!(github_asset_sha256(&asset), None);
+    }
+
+    #[test]
+    fn test_release_selection_skips_versions_without_matching_source_asset() {
+        let mut parsed = make_parsed("23.1.7");
+        parsed.pkg_name = "llvm-project".to_string();
+        parsed.source_file = Some("llvm-project-23.1.7.src.tar.xz".to_string());
+        parsed.raw_vars.insert("PKG_VERSION".to_string(), "23.1.7".to_string());
+        let init = GithubRelease {
+            tag_name: "llvmorg-24-init".to_string(),
+            prerelease: false,
+            draft: false,
+            tarball_url: None,
+            assets: vec![],
+        };
+        let stable = GithubRelease {
+            tag_name: "llvmorg-23.1.8".to_string(),
+            prerelease: false,
+            draft: false,
+            tarball_url: None,
+            assets: vec![
+                github_asset("LLVM-23.1.8-Linux-X64.tar.xz"),
+                github_asset("llvm-project-23.1.8.src.tar.xz"),
+            ],
+        };
+        let releases = vec![init, stable];
+        let selected = select_github_release_with_source_asset(
+            &releases,
+            &TagTemplate::Custom("llvmorg-${VERSION}".to_string()),
+            true,
+            &parsed,
+        ).expect("stable release with source asset should be selected");
+        assert_eq!(selected.tag_name, "llvmorg-23.1.8");
+    }
+
+    #[test]
+    fn test_github_release_selection_respects_include_prerelease() {
+        fn release(tag: &str, prerelease: bool, draft: bool) -> GithubRelease {
+            GithubRelease {
+                tag_name: tag.to_string(),
+                prerelease,
+                draft,
+                tarball_url: None,
+                assets: vec![],
+            }
+        }
+        let releases = vec![
+            release("v1.15.0-beta.7", true, true),
+            release("v1.15.0-beta.6", true, false),
+            release("v1.15.0-beta.5", true, false),
+            release("v1.14.11", false, false),
+        ];
+
+        let stable = select_github_release(&releases, &TagTemplate::WithV, false, "1.14.11").unwrap();
+        assert_eq!(stable.tag_name, "v1.14.11");
+
+        let latest = select_github_release(&releases, &TagTemplate::WithV, true, "1.14.11").unwrap();
+        assert_eq!(latest.tag_name, "v1.15.0-beta.6");
+    }
+
+    #[test]
+    fn test_github_release_selection_orders_versions_not_api_order() {
+        fn release(tag: &str, prerelease: bool) -> GithubRelease {
+            GithubRelease {
+                tag_name: tag.to_string(),
+                prerelease,
+                draft: false,
+                tarball_url: None,
+                assets: vec![],
+            }
+        }
+        // protobuf publishes the stable maintenance release after the newer RC,
+        // so GitHub's API order is not version order.
+        let releases = vec![
+            release("v37.1", false),
+            release("v38.0-rc1", true),
+        ];
+        let stable = select_github_release(&releases, &TagTemplate::WithV, false, "1.14.11").unwrap();
+        assert_eq!(stable.tag_name, "v37.1");
+        let latest = select_github_release(&releases, &TagTemplate::WithV, true, "1.14.11").unwrap();
+        assert_eq!(latest.tag_name, "v38.0-rc1");
+    }
+
 
     // ── apply_rule ────────────────────────────────────────────────────────
 
