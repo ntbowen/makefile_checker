@@ -208,6 +208,16 @@ source-type special cases:
   `69df35dc42b6d11710ce1abdf4a0e1613feba8fca009f9c9a93d1716926ccac3`.
   Note this upstream is plain HTTP (not HTTPS) — the directory-listing fetch
   must not force TLS.
+- `lua-neturl` / version-hash pairing inversion: the Makefile declared
+  PKG_REAL_VERSION 1.2-1 with hash `5cbc7386...` — but that digest belongs to
+  the NEWER v1.3-1 codeload artifact, not the declared 1.2-1 one (whose real
+  digest is `fc4ea1b114125ae821bef385936cd12429485204576e77b6283692bd0cc9b1ab`).
+  A botched downgrade or partial sync left version and hash pointing at
+  different upstream versions — broken either way since download yields the
+  1.2-1 bytes.  Also a split-pattern LuaRocks-style sample: `-1` rock
+  revision hyphens are non-prerelease, subst chain maps them to dots.
+  Correct resolution was the upgrade path: bump REAL_VERSION to 1.3-1 where
+  the pre-existing hash is already right.
 - `tailscale` phantom false positive (fixed): the probe URL was built from
   the normalised source_urls (trailing '?' stripped) producing a bogus
   ".../v1.107.0-pre/tailscale-...tar.gz" directory path → 404 → false phantom
