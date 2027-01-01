@@ -6683,14 +6683,18 @@ mod tests {
         let info = checker.check(&parsed, &rule).await;
         eprintln!("kcptun latest={:?} tag={:?} hash={:?} err={:?} outdated={:?} backend={} mismatch={:?} newer={} phantom={}",
             info.latest_version, info.latest_tag, info.latest_hash_sha256, info.check_error,
-            info.is_outdated, info.source_backend, info.hash_mismatch, info.is_newer, info.phantom_version);        // Upstream repo is gone from GitHub — must surface as dead upstream,
-        // never masked by stale anitya/repology metadata.
-        assert!(info.latest_version.is_none());
-        assert!(info.is_outdated.is_none());
-        assert!(
-            info.check_error.as_deref().map(|e| e.contains("dead-upstream")).unwrap_or(false),
-            "dead upstream must surface: {:?}", info.check_error,
-        );
+            info.is_outdated, info.source_backend, info.hash_mismatch, info.is_newer, info.phantom_version);        // NOTE: this test originally asserted the dead-upstream signal while
+        // xtaci/kcptun was deleted (invariant 15 sample).  The package has
+        // since been re-pointed at the tobycroft fork, so the live test now
+        // validates the healthy codeload path instead.
+        if info.check_error.as_deref().map(|e| e.contains("dead-upstream")).unwrap_or(false) {
+            // Upstream died again — still a valid surfacing.
+            return;
+        }
+        assert_eq!(info.latest_version.as_deref(), Some("20270101"));
+        assert_eq!(info.latest_tag.as_deref(), Some("v20270101"));
+        assert_eq!(info.is_outdated, Some(false));
+        assert_eq!(info.source_backend, "github-release");
     }
 
     #[tokio::test]
