@@ -6699,6 +6699,29 @@ mod tests {
 
     #[tokio::test]
     #[ignore]
+    async fn test_integration_naiveproxy_probe() {
+        use crate::makefile_parser::parse_makefile;
+        use std::path::Path;
+        let path = Path::new("/home/zag/OpenWrt/package/zagwrt/master/packages/net/naiveproxy/Makefile");
+        if !path.exists() { return; }
+        let parsed = parse_makefile(path).unwrap().unwrap();
+        eprintln!("naiveproxy source_type={:?} version={:?} effective={:?} file={:?}",
+            parsed.source_type, parsed.pkg_version, parsed.effective_version(), parsed.source_file);
+        let cfg = crate::config::Config::load();
+        let checker = UpstreamChecker::new(cfg.github_token.as_deref(), 60, 1).unwrap();
+        let rule = PkgRule::default();
+        let info = checker.check(&parsed, &rule).await;
+        eprintln!("naiveproxy latest={:?} tag={:?} hash={:?} err={:?} outdated={:?} backend={} mismatch={:?} real={:?}",
+            info.latest_version, info.latest_tag, info.latest_hash_sha256, info.check_error,
+            info.is_outdated, info.source_backend, info.hash_mismatch, info.write_pkg_real_version);        assert_eq!(info.latest_version.as_deref(), Some("154.0.8037.49-5"));
+        assert_eq!(info.latest_tag.as_deref(), Some("v154.0.8037.49-5"));
+        assert_eq!(info.is_outdated, Some(true));
+        assert_eq!(info.write_pkg_real_version.as_deref(), Some("154.0.8037.49-5"));
+        assert!(info.write_pkg_version.is_none());
+    }
+
+    #[tokio::test]
+    #[ignore]
     async fn test_integration_nmap_probe() {
         use crate::makefile_parser::parse_makefile;
         use std::path::Path;

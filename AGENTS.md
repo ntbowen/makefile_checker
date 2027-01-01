@@ -236,6 +236,13 @@ source-type special cases:
   package is unbuildable from source, yet anitya still reports 20261127 as
   the latest version.  Before invariant 15 the checker masked this behind the
   anitya fallback and reported "up to date".
+- `naiveproxy`: second instance of the version-hash pairing inversion (the
+  lua-neturl pattern): Makefile declares REAL_VERSION `148.0.7778.96-5` but
+  its hash `945e89a4...` is the digest of the NEWER v154.0.8037.49-5 artifact;
+  the declared artifact's real digest is
+  `38ef6ca7a236d5dd2c7a23e488358bd4b516d7b023bffd85690a0a019a1c2c5c`.
+  Chromium-style four-component versions with a hyphenated patch revision
+  (`148.0.7778.96-5`) compare correctly under numeric component ordering.
 - `tailscale` phantom false positive (fixed): the probe URL was built from
   the normalised source_urls (trailing '?' stripped) producing a bogus
   ".../v1.107.0-pre/tailscale-...tar.gz" directory path → 404 → false phantom
