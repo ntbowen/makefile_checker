@@ -218,6 +218,11 @@ source-type special cases:
   revision hyphens are non-prerelease, subst chain maps them to dots.
   Correct resolution was the upgrade path: bump REAL_VERSION to 1.3-1 where
   the pre-existing hash is already right.
+- `nmap`: unusual upstream numbering — after 7.99 come 7.991/7.992/7.993,
+  which plain numeric component comparison orders correctly (991 > 99) but
+  string or semver-naive ordering would not; `7.993` is real and latest.
+  Correct `nmap-7.993.tar.bz2` SHA-256
+  `270e55f04915bfcecb5db8feb959d4c5ba86a48c094520a4f1c07571e1c79c59`.
 - `tailscale` phantom false positive (fixed): the probe URL was built from
   the normalised source_urls (trailing '?' stripped) producing a bogus
   ".../v1.107.0-pre/tailscale-...tar.gz" directory path → 404 → false phantom

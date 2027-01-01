@@ -6635,6 +6635,31 @@ mod tests {
 
     #[tokio::test]
     #[ignore]
+    async fn test_integration_nmap_probe() {
+        use crate::makefile_parser::parse_makefile;
+        use std::path::Path;
+        let path = Path::new("/home/zag/OpenWrt/package/zagwrt/master/packages/net/nmap/Makefile");
+        if !path.exists() { return; }
+        let parsed = parse_makefile(path).unwrap().unwrap();
+        eprintln!("nmap source_type={:?} version={:?} file={:?}",
+            parsed.source_type, parsed.pkg_version, parsed.source_file);
+        let cfg = crate::config::Config::load();
+        let checker = UpstreamChecker::new(cfg.github_token.as_deref(), 60, 1).unwrap();
+        let rule = PkgRule::default();
+        let info = checker.check(&parsed, &rule).await;
+        eprintln!("nmap latest={:?} hash={:?} err={:?} outdated={:?} backend={} mismatch={:?} newer={}",
+            info.latest_version, info.latest_hash_sha256, info.check_error,
+            info.is_outdated, info.source_backend, info.hash_mismatch, info.is_newer);        assert_eq!(info.latest_version.as_deref(), Some("7.993"));
+        assert_eq!(info.is_outdated, Some(false));
+        assert_eq!(
+            info.latest_hash_sha256.as_deref(),
+            Some("270e55f04915bfcecb5db8feb959d4c5ba86a48c094520a4f1c07571e1c79c59"),
+        );
+        assert_eq!(info.hash_mismatch, Some(true));
+    }
+
+    #[tokio::test]
+    #[ignore]
     async fn test_integration_lua_neturl_probe() {
         use crate::makefile_parser::parse_makefile;
         use std::path::Path;
