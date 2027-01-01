@@ -202,6 +202,12 @@ source-type special cases:
   would construct artifact URLs missing the directory component.  Correct
   `vnstat-2.14.tar.gz` SHA-256:
   `8ba2119b3c6f780775135f9c9fa7236867da67e2f93649f1313319b9cf48f87c`.
+- `udns`: second zero-change validation of the slash-less CustomUrl rule —
+  plain `http://www.corpit.ru/mjt/udns` directory, correct
+  `udns-0.7.tar.gz` SHA-256
+  `69df35dc42b6d11710ce1abdf4a0e1613feba8fca009f9c9a93d1716926ccac3`.
+  Note this upstream is plain HTTP (not HTTPS) — the directory-listing fetch
+  must not force TLS.
 - `tailscale` phantom false positive (fixed): the probe URL was built from
   the normalised source_urls (trailing '?' stripped) producing a bogus
   ".../v1.107.0-pre/tailscale-...tar.gz" directory path → 404 → false phantom

@@ -6635,6 +6635,32 @@ mod tests {
 
     #[tokio::test]
     #[ignore]
+    async fn test_integration_udns_probe() {
+        use crate::makefile_parser::parse_makefile;
+        use std::path::Path;
+        let path = Path::new("/home/zag/OpenWrt/package/zagwrt/master/packages/libs/udns/Makefile");
+        if !path.exists() { return; }
+        let parsed = parse_makefile(path).unwrap().unwrap();
+        eprintln!("udns source_type={:?} version={:?} file={:?}",
+            parsed.source_type, parsed.pkg_version, parsed.source_file);
+        let cfg = crate::config::Config::load();
+        let checker = UpstreamChecker::new(cfg.github_token.as_deref(), 60, 1).unwrap();
+        let rule = PkgRule::default();
+        let info = checker.check(&parsed, &rule).await;
+        eprintln!("udns latest={:?} hash={:?} err={:?} outdated={:?} backend={} mismatch={:?}",
+            info.latest_version, info.latest_hash_sha256, info.check_error,
+            info.is_outdated, info.source_backend, info.hash_mismatch);        assert_eq!(info.latest_version.as_deref(), Some("0.7"));
+        assert_eq!(info.is_outdated, Some(false));
+        assert_eq!(
+            info.latest_hash_sha256.as_deref(),
+            Some("69df35dc42b6d11710ce1abdf4a0e1613feba8fca009f9c9a93d1716926ccac3"),
+        );
+        assert_eq!(info.hash_mismatch, Some(true));
+        assert_eq!(info.source_backend, "directory-listing");
+    }
+
+    #[tokio::test]
+    #[ignore]
     async fn test_integration_vnstat2_probe() {
         use crate::makefile_parser::parse_makefile;
         use std::path::Path;
