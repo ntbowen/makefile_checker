@@ -74,6 +74,13 @@ source-type special cases:
     (`expanded_source_url_tokens`), never the normalised source_urls — joining
     onto a stripped codeload token yields ".../tag/<file>" (404) and caused a
     phantom-version false positive on tailscale.
+15. A 404 on repo-level GitHub endpoints is a dead upstream, not missing
+    metadata.  Renames redirect (the zstd case), so 404 means deleted/private/
+    renamed-without-redirect.  The signal must surface as check_error and must
+    NEVER be masked by the Repology/Anitya fallback — those caches still carry
+    what once existed and would report the package up-to-date while the
+    artifact source is gone.  First-page tags/releases fetch failures are the
+    true cause of "nothing found", surface them instead of a generic no-match.
 14. A bare git tag is not a release.  tailscale tags v1.107.0-pre (lightweight,
     no release object, no annotation) to open a development cycle while the
     newest actual release is the annotated v1.106.8.  The include_prerelease
@@ -223,6 +230,12 @@ source-type special cases:
   string or semver-naive ordering would not; `7.993` is real and latest.
   Correct `nmap-7.993.tar.bz2` SHA-256
   `270e55f04915bfcecb5db8feb959d4c5ba86a48c094520a4f1c07571e1c79c59`.
+- `kcptun` / vanished upstream: xtaci/kcptun was deleted or made private on
+  GitHub while the author stays active on sibling repos (kcp-go, smux).
+  Repo API, codeload artifact and even the OpenWrt mirror all 404 — the
+  package is unbuildable from source, yet anitya still reports 20261127 as
+  the latest version.  Before invariant 15 the checker masked this behind the
+  anitya fallback and reported "up to date".
 - `tailscale` phantom false positive (fixed): the probe URL was built from
   the normalised source_urls (trailing '?' stripped) producing a bogus
   ".../v1.107.0-pre/tailscale-...tar.gz" directory path → 404 → false phantom

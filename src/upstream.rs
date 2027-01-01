@@ -2111,6 +2111,11 @@ impl UpstreamChecker {
 
         // Repology → Anitya fallback chain: try if primary gave no version
         let result = match result {
+            // A confirmed-dead upstream must not be masked by stale metadata:
+            // anitya/repology cache what once existed and would report the
+            // package as up-to-date while the artifact source is gone.
+            Ok(ref info) if info.check_error.as_deref()
+                .map(|e| e.contains("dead-upstream")).unwrap_or(false) => result,
             Ok(ref info) if info.latest_version.is_none() && info.check_error.is_some() => {
                 if let Ok(repology) = self.check_repology(parsed).await {
                     if repology.latest_version.is_some() {
@@ -2469,6 +2474,17 @@ impl UpstreamChecker {
             }
             return Err(anyhow::anyhow!("GitHub API HTTP {}: {}", status, body.chars().take(200).collect::<String>()));
         }
+        if status == reqwest::StatusCode::NOT_FOUND {
+            // Repo-level endpoints (/repos/o/r/tags, /releases) only 404 when
+            // the repository itself is gone: deleted, made private, or
+            // renamed WITHOUT a redirect (renames normally redirect — the
+            // zstd case).  Zero-tag repos return 200 with [].  This is a
+            // dead-upstream signal, qualitatively different from a transient
+            // failure, and must never be masked by metadata fallback.
+            return Err(anyhow::anyhow!(
+                "dead-upstream: GitHub repository not found (HTTP 404; deleted, private or renamed)"
+            ));
+        }
         resp.error_for_status().context("GitHub API HTTP error")
     }
 
@@ -2664,6 +2680,7 @@ impl UpstreamChecker {
         // before lf-* appears (page 4).  For Plain/WithV one page is sufficient.
         let max_pages: u32 = if matches!(tag_template, TagTemplate::Custom(_)) { 10 } else { 1 };
         let mut tags: Vec<GithubTag> = Vec::new();
+        let mut first_page_error: Option<anyhow::Error> = None;
         let mut best_found = false;
         for page in 1..=max_pages {
             let page_str = page.to_string();
@@ -2674,8 +2691,16 @@ impl UpstreamChecker {
                     Ok(t) => t,
                     Err(_) => break,
                 },
-                // Rate-limit or network error: stop fetching more pages but keep what we have
-                Err(_) => break,
+                // Rate-limit or network error: stop fetching more pages but keep what we have.
+                // A first-page failure leaves us with NOTHING — record it so the
+                // no-match tail can report the true cause instead of the
+                // misleading "no matching tags found".
+                Err(e) => {
+                    if page == 1 {
+                        first_page_error = Some(e);
+                    }
+                    break;
+                }
             };
             let incomplete = page_tags.len() < 100;
             tags.extend(page_tags);
@@ -2781,6 +2806,15 @@ impl UpstreamChecker {
             });
         }
 
+        if tags.is_empty() {
+            if let Some(e) = first_page_error {
+                return Ok(self.unknown_info_with_url(
+                    parsed,
+                    &format!("{:#}", e),
+                    upstream_url,
+                ));
+            }
+        }
         Ok(self.unknown_info_with_url(parsed, "no stable releases or tags found", upstream_url))
     }
 
@@ -6631,6 +6665,32 @@ mod tests {
         assert_eq!(U::go_line_of("1.27.5"), "1.27");
         assert_eq!(U::go_line_of("1.28rc1"), "1.28");
         assert_eq!(U::go_line_of("1.27"), "1.27");
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_integration_kcptun_probe() {
+        use crate::makefile_parser::parse_makefile;
+        use std::path::Path;
+        let path = Path::new("/home/zag/OpenWrt/package/zagwrt/master/packages/net/kcptun/Makefile");
+        if !path.exists() { return; }
+        let parsed = parse_makefile(path).unwrap().unwrap();
+        eprintln!("kcptun source_type={:?} version={:?} file={:?}",
+            parsed.source_type, parsed.pkg_version, parsed.source_file);
+        let cfg = crate::config::Config::load();
+        let checker = UpstreamChecker::new(cfg.github_token.as_deref(), 60, 1).unwrap();
+        let rule = PkgRule::default();
+        let info = checker.check(&parsed, &rule).await;
+        eprintln!("kcptun latest={:?} tag={:?} hash={:?} err={:?} outdated={:?} backend={} mismatch={:?} newer={} phantom={}",
+            info.latest_version, info.latest_tag, info.latest_hash_sha256, info.check_error,
+            info.is_outdated, info.source_backend, info.hash_mismatch, info.is_newer, info.phantom_version);        // Upstream repo is gone from GitHub — must surface as dead upstream,
+        // never masked by stale anitya/repology metadata.
+        assert!(info.latest_version.is_none());
+        assert!(info.is_outdated.is_none());
+        assert!(
+            info.check_error.as_deref().map(|e| e.contains("dead-upstream")).unwrap_or(false),
+            "dead upstream must surface: {:?}", info.check_error,
+        );
     }
 
     #[tokio::test]
