@@ -73,7 +73,10 @@ source-type special cases:
     Probe/download paths must use the RAW expanded tokens
     (`expanded_source_url_tokens`), never the normalised source_urls — joining
     onto a stripped codeload token yields ".../tag/<file>" (404) and caused a
-    phantom-version false positive on tailscale.
+    phantom-version false positive on tailscale.  The same bug existed in
+    verify_hash's direct-HTTP fallback (used when no OpenWrt download.pl root
+    is found): every codeload package silently failed hash verification
+    (mismatch=None) until 0.1.127 — surfaced by libndpi.
 15. A 404 on repo-level GitHub endpoints is a dead upstream, not missing
     metadata.  Renames redirect (the zstd case), so 404 means deleted/private/
     renamed-without-redirect.  The signal must surface as check_error and must
@@ -183,6 +186,13 @@ source-type special cases:
   maintainer-fixed net/sing-box Makefile.  Also applied to 3proxy
   (`1.1.0-pre3` → `_pre3` split) as a repair of an up-to-date but
   unbuildable package — hash/artifact untouched, only structure rewritten.
+- `libndpi` / codename-suffixed upstream versions: ntop/nDPI tags releases
+  like `6.1-qubitowl` — a hyphenated codename suffix that is apk-invalid.
+  Not a prerelease keyword, so the transformation maps the hyphen to a dot
+  (`6.1-qubitowl` → `6.1.qubitowl`, sorting after the bare release).  The
+  declared codeload hash `b2d56b585d5f0196c104ed566e41945b19e9f968842e698daf6b462179b6c962`
+  is correct for `libndpi-6.1-qubitowl.tar.gz`; the fix is purely structural
+  (REAL_VERSION split), hash untouched.
 - `golangX.Y` / go.dev JSON backend: go.dev serves no directory index but
   publishes canonical machine-readable releases at `/dl/?mode=json` with
   per-file sha256 digests — the authoritative hash source (like GitHub API

@@ -4882,11 +4882,16 @@ impl UpstreamChecker {
             }
         }
 
-        // Fallback: try each expanded source URL directly.
+        // Fallback: try each expanded source URL directly.  MUST use the raw
+        // expanded tokens (invariant 13): the normalised source_urls have the
+        // trailing '?' stripped, and joining a filename onto such a codeload
+        // token yields a bogus directory path that always 404s — which made
+        // mirror verification silently impossible for every codeload package
+        // when no OpenWrt download.pl root is available.
         use sha2::{Digest, Sha256};
         let fname = parsed.source_file.as_deref()
             .ok_or_else(|| anyhow::anyhow!("PKG_SOURCE not set"))?;
-        for url in &parsed.source_urls {
+        for url in &expanded_source_url_tokens(parsed) {
             let full_url = if url.ends_with('/') {
                 format!("{}{}", url, fname)
             } else {
@@ -6742,6 +6747,34 @@ mod tests {
         assert_eq!(info.is_outdated, Some(true));
         assert_eq!(info.write_pkg_real_version.as_deref(), Some("154.0.8037.49-5"));
         assert!(info.write_pkg_version.is_none());
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_integration_libndpi_probe() {
+        use crate::makefile_parser::parse_makefile;
+        use std::path::Path;
+        let path = Path::new("/home/zag/OpenWrt/package/zagwrt/master/packages/libs/libndpi/Makefile");
+        if !path.exists() { return; }
+        let parsed = parse_makefile(path).unwrap().unwrap();
+        let cfg = crate::config::Config::load();
+        let checker = UpstreamChecker::new(cfg.github_token.as_deref(), 60, 1).unwrap();
+        let rule = PkgRule::default();
+        let info = checker.check(&parsed, &rule).await;
+        eprintln!("libndpi latest={:?} tag={:?} hash={:?} err={:?} outdated={:?} backend={} mismatch={:?} phantom={} introduce={:?} newer={}",
+            info.latest_version, info.latest_tag, info.latest_hash_sha256, info.check_error,
+            info.is_outdated, info.source_backend, info.hash_mismatch, info.phantom_version,
+            info.introduce_real_version, info.is_newer);
+        // The 6.1-qubitowl codename-suffixed tag is real upstream and the
+        // declared hash is correct for the exact codeload artifact — verify
+        // must reach it even without an OpenWrt download.pl root (raw-token
+        // join, invariant 13).  introduce_real_version is asserted loosely
+        // because the test reads the live Makefile, which may already have
+        // been transformed.
+        assert_eq!(info.latest_version.as_deref(), Some("6.1-qubitowl"));
+        assert_eq!(info.hash_mismatch, Some(false));
+        assert_eq!(info.latest_hash_sha256.as_deref(),
+            Some("b2d56b585d5f0196c104ed566e41945b19e9f968842e698daf6b462179b6c962"));
     }
 
     #[tokio::test]
