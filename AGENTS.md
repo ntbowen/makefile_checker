@@ -89,6 +89,30 @@ source-type special cases:
     newest actual release is the annotated v1.106.8.  The include_prerelease
     policy exists exactly for this: with it off, pre/rc tags are filtered and
     the stable line surfaces.  upstream OpenWrt tracks the stable line.
+15. Prerelease filtering is relative to the tracked line (0.1.130).  When the
+    current version is itself prerelease-shaped, candidates must INCLUDE
+    prereleases — filtering them hides the package's own version line
+    entirely (avahi tracking 0.9-rc* reported latest=0.8 and looked
+    healthy).  This does not weaken invariant 14: stable-line packages still
+    never jump INTO prereleases.  effective_include_prerelease() is the
+    single implementation, applied in both check_inner and apply_rule.
+16. write_pkg_version is populated unconditionally by the github tags/release
+    paths, even when versions are equal modulo spelling — the apk-safety
+    bump branch must therefore gate on is_outdated == Some(true).  Otherwise
+    upstream avahi's healthy form (PKG_VERSION 0.9_rc5 — already the apk-safe
+    spelling of tag v0.9-rc5, with hardcoded upstream-spelling artifact
+    references) gets a spurious introduce_real_version rewrite.
+17. Half-done manual bumps leave the artifact ref pointing at a different
+    upstream version than PKG_VERSION claims (avahi declared 0.9-rc5 while
+    the whole pipeline fetched v0.9-rc4 — artifact self-consistent, so hash
+    verification passed and nothing else fired).  Detected statically by
+    artifact_version_inconsistency(): extract the codeload/archive ref
+    version and compare separator-normalized segment sequences against
+    PKG_VERSION/effective version.  Separator choice is NOT significant
+    (lm-sensors tags 3-6-2 for 3.6.2; lua-openssl 0.10.0-0 vs 0.10.0.0) —
+    only segment content is.  Surfaced as a scan-time lint warning in batch
+    and interactive modes; tuned to zero false positives across the full
+    1156-package feeds tree.
 
 ## Known verification examples
 

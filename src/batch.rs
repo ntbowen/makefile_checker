@@ -43,6 +43,20 @@ pub async fn run(opts: BatchOptions) -> Result<()> {
     }
     println!("parsed {} valid packages", parsed_list.len());
 
+    // Static lint: half-done version bumps leave the artifact ref pointing at
+    // a different upstream version than PKG_VERSION claims (avahi declared
+    // 0.9-rc5 while downloading rc4).  Purely local — runs before networking.
+    for p in &parsed_list {
+        if let Some((ref_ver, eff_ver)) =
+            crate::upstream::UpstreamChecker::artifact_version_inconsistency(p)
+        {
+            println!(
+                "  \u{26a0} {}: artifact ref version {} disagrees with PKG_VERSION {} — half-done bump, package internally inconsistent",
+                p.pkg_name, ref_ver, eff_ver
+            );
+        }
+    }
+
     // --pkg filter (exact match on pkg_name or folder name)
     if !opts.pkgs.is_empty() {
         let want: std::collections::HashSet<&str> =

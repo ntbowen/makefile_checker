@@ -1915,6 +1915,15 @@ impl UpstreamChecker {
             return Ok(self.unknown_info(parsed, "local package (no upstream source)"));
         }
 
+        // A package already tracking a prerelease line must see prerelease
+        // candidates — filtering them hides its own version line entirely
+        // (avahi tracking 0.9-rc* reported latest=0.8 and looked healthy).
+        // This does not weaken the tailscale invariant: stable-line packages
+        // still never jump INTO prereleases; the relaxation applies only when
+        // the current version itself is already prerelease-shaped.
+        let include_prerelease =
+            effective_include_prerelease(rule.include_prerelease, parsed.effective_version());
+
         // PkgRule url_regex override: bypasses source detection
         if let (Some(url), Some(pattern)) = (&rule.url_regex_url, &rule.url_regex_pattern) {
             return self.check_url_regex(parsed, url, pattern).await;
@@ -1926,7 +1935,7 @@ impl UpstreamChecker {
             if parts.len() == 2 {
                 let tag_template = crate::makefile_parser::TagTemplate::WithV;
                 return self.check_github_release(
-                    parsed, parts[0], parts[1], &tag_template, rule.include_prerelease,
+                    parsed, parts[0], parts[1], &tag_template, include_prerelease,
                 ).await;
             }
         }
@@ -1945,7 +1954,7 @@ impl UpstreamChecker {
                 ("", path)
             };
             let tag_template = crate::makefile_parser::TagTemplate::WithV;
-            return self.check_gitlab(parsed, host, owner, repo, &tag_template, rule.include_prerelease).await;
+            return self.check_gitlab(parsed, host, owner, repo, &tag_template, include_prerelease).await;
         }
 
         // PkgRule gitea override: "host:owner/repo"
@@ -1961,7 +1970,7 @@ impl UpstreamChecker {
                 ("", path)
             };
             let tag_template = crate::makefile_parser::TagTemplate::WithV;
-            return self.check_gitea(parsed, host, owner, repo, &tag_template, rule.include_prerelease).await;
+            return self.check_gitea(parsed, host, owner, repo, &tag_template, include_prerelease).await;
         }
 
         // For wakeonlan, use debian_pool to parse PKG_SOURCE_URL directly
@@ -2022,7 +2031,7 @@ impl UpstreamChecker {
         let result = match &parsed.source_type {
             SourceType::GitHubRelease { owner, repo, tag_template } => {
                 self.check_github_release(
-                    parsed, owner, repo, tag_template, rule.include_prerelease,
+                    parsed, owner, repo, tag_template, include_prerelease,
                 ).await
             }
             SourceType::GitHubCommit { owner, repo, commit } => {
@@ -2032,13 +2041,13 @@ impl UpstreamChecker {
                 self.check_github_tag_path(parsed, owner, repo, tag_path).await
             }
             SourceType::GitLab { host, owner, repo, tag_template } => {
-                self.check_gitlab(parsed, host, owner, repo, tag_template, rule.include_prerelease).await
+                self.check_gitlab(parsed, host, owner, repo, tag_template, include_prerelease).await
             }
             SourceType::BitBucket { owner, repo, tag_template } => {
                 self.check_bitbucket(parsed, owner, repo, tag_template).await
             }
             SourceType::Gitea { host, owner, repo, tag_template } => {
-                self.check_gitea(parsed, host, owner, repo, tag_template, rule.include_prerelease).await
+                self.check_gitea(parsed, host, owner, repo, tag_template, include_prerelease).await
             }
             SourceType::SourceForge { project } => {
                 self.check_sourceforge(parsed, project).await
@@ -2068,7 +2077,7 @@ impl UpstreamChecker {
             SourceType::UrlRegex { url, regex } =>
                 self.check_url_regex(parsed, url, regex).await,
             SourceType::GoLang =>
-                self.check_golang(parsed, rule.include_prerelease).await,
+                self.check_golang(parsed, include_prerelease).await,
             SourceType::GoogleSource { repo_url } =>
                 Ok(self.unknown_info_with_url(parsed, "googlesource", repo_url)),
             SourceType::Freedesktop { project } => {
@@ -2076,7 +2085,7 @@ impl UpstreamChecker {
                 // gstreamer tags are plain version numbers (e.g. 1.26.4, not v1.26.4)
                 self.check_gitlab(parsed, "gitlab.freedesktop.org",
                     "gstreamer", &project,
-                    &TagTemplate::Plain, rule.include_prerelease).await
+                    &TagTemplate::Plain, include_prerelease).await
             },
             SourceType::NoSource =>
                 Ok(self.unknown_info(parsed, "no-source")),
@@ -2270,6 +2279,67 @@ impl UpstreamChecker {
         None
     }
 
+    /// Detect a half-done version bump: the codeload/archive URL ref encodes
+    /// an upstream version that disagrees with PKG_VERSION/REAL_VERSION.
+    /// (avahi declared 0.9-rc5 while the whole artifact pipeline still
+    /// fetched v0.9-rc4 — internally inconsistent, unbuildable as intended.)
+    /// Returns Some((ref_version, effective_version)) when inconsistent.
+    /// Purely local — no network.
+    pub fn artifact_version_inconsistency(parsed: &ParsedMakefile) -> Option<(String, String)> {
+        use crate::makefile_parser::SourceType;
+        let template = match &parsed.source_type {
+            SourceType::GitHubRelease { tag_template, .. } => tag_template,
+            _ => return None,
+        };
+        let re_codeload = regex::Regex::new(
+            r"https://codeload\.github\.com/[^/]+/[^/]+/(?:tar\.gz|zip)/([^?]+)").unwrap();
+        let re_archive = regex::Regex::new(
+            r"https://github\.com/[^/]+/[^/]+/archive/([^/?]+?)(?:\.tar\.gz|\.zip|$)").unwrap();
+        let mut ref_part: Option<String> = None;
+        for url in &parsed.source_urls {
+            if let Some(caps) = re_codeload.captures(url) {
+                ref_part = Some(caps[1].to_string());
+                break;
+            }
+            if let Some(caps) = re_archive.captures(url) {
+                ref_part = Some(caps[1].to_string());
+                break;
+            }
+        }
+        let ref_part = ref_part?;
+        // Skip refs that are still variable expressions or commit hashes —
+        // no literal version judgement is possible for those.
+        if ref_part.contains('$') || ref_part.len() == 40
+            && ref_part.chars().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        let extracted = extract_version_from_tag(&ref_part, template);
+        if extracted.len() < 3
+            || !extracted.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+            return None;
+        }
+        // Separator spelling is not significant: apk-safe mangling maps '-'
+        // to '_' or '.', and some upstreams tag with hyphens where the
+        // version uses dots (lm-sensors tags 3-6-2 for version 3.6.2).
+        // Normalize all separators before comparing — versions that differ
+        // only in separators ARE the same upstream version.
+        // Split on any separator and compare segment sequences: versions
+        // differing only in separator choice ARE the same upstream version
+        // ('0.10.0-0' vs '0.10.0.0', '3-6-2' vs '3.6.2').
+        let segs = |s: &str| -> Vec<String> {
+            s.replace(['_', '-'], ".")
+                .split('.')
+                .filter(|p| !p.is_empty())
+                .map(|p| p.to_string())
+                .collect()
+        };
+        let effective = parsed.effective_version();
+        if segs(&extracted) == segs(effective) || segs(&extracted) == segs(&parsed.pkg_version) {
+            return None;
+        }
+        Some((extracted, effective.to_string()))
+    }
+
     /// Post-process a finished UpstreamInfo: detect version format mismatch
     /// between current and latest, set `format_mismatch = true` and clear the
     /// write fields so the package cannot be auto-updated.
@@ -2342,8 +2412,14 @@ impl UpstreamChecker {
         // Determine which raw upstream version needs the transformation:
         // the version being written on a bump, or the current literal when
         // it is itself invalid (build-breaking state worth repairing).
-        let target = if let Some(v) = info.write_pkg_version.clone() {
-            Some((v, true))
+        // The bump branch is gated on actual outdatedness: write_pkg_version
+        // is populated unconditionally by the github tags/release paths, even
+        // when versions are equal modulo spelling (e.g. upstream avahi ships
+        // PKG_VERSION 0.9_rc5 — already the apk-safe form of the 0.9-rc5 tag).
+        // Treating that as a bump would misfire the split introduction on a
+        // healthy Makefile.
+        let target = if info.is_outdated == Some(true) {
+            info.write_pkg_version.clone().map(|v| (v, true))
         } else if info.check_error.is_none()
             && !info.format_mismatch
             && info.latest_version.is_some()
@@ -5453,8 +5529,11 @@ fn apply_rule(info: &mut UpstreamInfo, rule: &PkgRule, parsed: &ParsedMakefile) 
         }
     }
 
-    // Pre-release check
-    if !rule.include_prerelease && is_prerelease_tag(&version) {
+    // Pre-release check — same relaxation as check_inner: a package already
+    // tracking a prerelease line keeps seeing prerelease candidates.
+    let include_prerelease =
+        effective_include_prerelease(rule.include_prerelease, parsed.effective_version());
+    if !include_prerelease && is_prerelease_tag(&version) {
         info.latest_version = None;
         info.is_outdated = None;
         info.check_error = Some("filtered: pre-release version".to_string());
@@ -5517,6 +5596,16 @@ fn extract_version_from_html_index(html: &str, current: &str) -> Option<String> 
 
 /// Returns true if a tag name looks like a pre-release
 /// (contains rc, alpha, beta, dev, pre, nightly, snapshot, test, next)
+/// Effective prerelease policy: explicit rule flag, OR the package's own
+/// current version is already prerelease-shaped.  A package tracking a
+/// prerelease line must keep seeing prerelease candidates — filtering them
+/// hides its own version line entirely (avahi tracking 0.9-rc* reported
+/// latest=0.8 and looked healthy).  This does not weaken the tailscale
+/// invariant: stable-line packages still never jump INTO prereleases.
+pub fn effective_include_prerelease(rule_flag: bool, current_version: &str) -> bool {
+    rule_flag || is_prerelease_tag(current_version)
+}
+
 pub fn is_prerelease_tag(tag: &str) -> bool {
     let lower = tag.to_lowercase();
     // Patterns: -rc1, .rc2, _alpha, -beta3, -dev, .pre, etc.
@@ -6798,6 +6887,82 @@ mod tests {
             Some("9364b70a12eb59a06830fb488d9357f90100dff0d98b23ea3593a183d43e6f2f"),
         );
         assert_eq!(info.hash_mismatch, Some(true));
+    }
+
+    #[test]
+    #[ignore]
+    fn test_scan_feeds_artifact_inconsistency() {
+        // offline lint scan over the whole feeds tree — used to tune the
+        // half-done-bump detection against real packages
+        let root = std::path::Path::new("/run/media/zag/67671017-8ebc-495b-8b22-c4f3dad56dbd/zagwrt/openwrt-25.12/feeds/packages");
+        if !root.exists() { return; }
+        let mut flagged = 0;
+        let mut scanned = 0;
+        for entry in walkdir::WalkDir::new(root).max_depth(3).into_iter().filter_map(|e| e.ok()) {
+            if entry.file_name() != "Makefile" { continue; }
+            let Ok(Some(parsed)) = crate::makefile_parser::parse_makefile(entry.path()) else { continue; };
+            scanned += 1;
+            if let Some((rv, ev)) = UpstreamChecker::artifact_version_inconsistency(&parsed) {
+                flagged += 1;
+                eprintln!("FLAG {}: ref={} effective={} ({:?})",
+                    parsed.pkg_name, rv, ev, entry.path());
+            }
+        }
+        eprintln!("scanned={} flagged={}", scanned, flagged);
+    }
+
+    #[test]
+    fn test_artifact_version_inconsistency_fixtures() {
+        fn lint(mk: &str) -> Option<(String, String)> {
+            let dir = std::env::temp_dir().join(format!("lintfix-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("Makefile");
+            std::fs::write(&path, mk).unwrap();
+            let parsed = crate::makefile_parser::parse_makefile(&path).unwrap().unwrap();
+            UpstreamChecker::artifact_version_inconsistency(&parsed)
+        }
+        fn avahi_mk(version: &str, refver: &str) -> String {
+            format!(
+                "PKG_NAME:=avahi\nPKG_VERSION:={version}\n\
+PKG_SOURCE:=$(PKG_NAME)-{refver}.tar.gz\n\
+PKG_SOURCE_URL:=https://codeload.github.com/avahi/avahi/tar.gz/v{refver}?\n\
+PKG_HASH:=00\n",
+            )
+        }
+        // broken avahi: declares rc5 but the artifact pipeline fetches rc4
+        assert_eq!(
+            lint(&avahi_mk("0.9-rc5", "0.9-rc4")),
+            Some(("0.9-rc4".to_string(), "0.9-rc5".to_string()))
+        );
+        // healthy upstream form: apk-safe underscore version, ref matches
+        assert_eq!(lint(&avahi_mk("0.9_rc5", "0.9-rc5")), None);
+        // lm-sensors spelling: hyphens in the tag are separator choice, same version
+        let lm = "PKG_NAME:=lm-sensors\nPKG_VERSION:=3.6.2\n\
+PKG_SOURCE:=$(PKG_NAME)-3-6-2.tar.gz\n\
+PKG_SOURCE_URL:=https://codeload.github.com/lm-sensors/lm-sensors/tar.gz/3-6-2?\n\
+PKG_HASH:=00\n";
+        assert_eq!(lint(lm), None);
+        // REAL_VERSION split: ref expands to the real version verbatim
+        let ndpi = "PKG_NAME:=libndpi\nPKG_REAL_VERSION:=6.1-qubitowl\n\
+PKG_VERSION:=$(firstword $(subst -, ,$(PKG_REAL_VERSION)))\n\
+PKG_SOURCE:=$(PKG_NAME)-$(PKG_REAL_VERSION).tar.gz\n\
+PKG_SOURCE_URL:=https://codeload.github.com/ntop/nDPI/tar.gz/$(PKG_REAL_VERSION)?\n\
+PKG_HASH:=00\n";
+        assert_eq!(lint(ndpi), None);
+    }
+
+    #[test]
+    fn test_effective_include_prerelease_relaxation() {
+        // stable-line package: prereleases stay filtered (tailscale invariant)
+        assert!(!effective_include_prerelease(false, "1.106.8"));
+        // explicit rule flag always wins
+        assert!(effective_include_prerelease(true, "1.106.8"));
+        // prerelease-line package: relaxation applies (avahi case)
+        assert!(effective_include_prerelease(false, "0.9-rc5"));
+        assert!(effective_include_prerelease(false, "0.9_rc5"));
+        assert!(effective_include_prerelease(false, "1.107.0-pre"));
+        // codename suffixes are NOT prereleases — no relaxation
+        assert!(!effective_include_prerelease(false, "6.1-qubitowl"));
     }
 
     #[tokio::test]

@@ -841,6 +841,23 @@ async fn run_check(config: &Config, lang: Lang) -> Result<()> {
         SCAN_VALID.get(lang),
     );
 
+    // Static lint: half-done version bumps leave the artifact ref pointing at
+    // a different upstream version than PKG_VERSION claims.
+    for p in &parsed_list {
+        if let Some((ref_ver, eff_ver)) =
+            crate::upstream::UpstreamChecker::artifact_version_inconsistency(p)
+        {
+            println!(
+                "  \u{26a0} {}: {} {} → {} — {}",
+                p.pkg_name.yellow().bold(),
+                LINT_HALF_DONE_BUMP.get(lang),
+                ref_ver,
+                eff_ver,
+                p.path.display()
+            );
+        }
+    }
+
     if parsed_list.is_empty() {
         println!("  {}", SCAN_NONE_VALID.get(lang));
         return Ok(());

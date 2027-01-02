@@ -88,6 +88,10 @@ pub const SCAN_VALID: T = T(
     "valid OpenWrt package Makefile(s)",
     "个有效的 OpenWrt 包 Makefile",
 );
+pub const LINT_HALF_DONE_BUMP: T = T(
+    "artifact ref version disagrees with PKG_VERSION — half-done bump, internally inconsistent",
+    "artifact 引用版本与 PKG_VERSION 不一致——半完成升级，包内部自相矛盾",
+);
 pub const SCAN_NONE_VALID: T = T(
     "No valid OpenWrt package Makefiles found.",
     "未找到有效的 OpenWrt 包 Makefile。",
