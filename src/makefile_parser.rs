@@ -1568,9 +1568,6 @@ fn detect_tag_template_with_vars(
     vars: &HashMap<String, String>,
 ) -> TagTemplate {
     let direct = detect_tag_template(ref_part, pkg_version);
-    if !matches!(direct, TagTemplate::Plain) {
-        return direct;
-    }
 
     let mut alternate_versions: Vec<String> = vars
         .iter()
@@ -1590,6 +1587,26 @@ fn detect_tag_template_with_vars(
         .collect();
     alternate_versions.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     alternate_versions.dedup();
+
+    // Exact-match precedence: when the ref is verbatim the expansion of an
+    // alternate version variable, the correct template is Plain — the ref IS
+    // that version.  This matters for the REAL_VERSION/apk-safe split pattern:
+    // pkg_version is the mangled short form (e.g. "6.1") while the ref carries
+    // the real upstream version with a codename suffix ("6.1-qubitowl").
+    // pkg_version-based detection would misfire here, treating the codename
+    // as a fixed template suffix (Custom("${VERSION}-qubitowl")) and then
+    // extracting truncated versions from every upstream tag.
+    if matches!(direct, TagTemplate::Custom(_)) {
+        for version in &alternate_versions {
+            if ref_part == version {
+                return TagTemplate::Plain;
+            }
+        }
+    }
+
+    if !matches!(direct, TagTemplate::Plain) {
+        return direct;
+    }
 
     for version in alternate_versions {
         let tmpl = detect_tag_template(ref_part, &version);
@@ -1876,6 +1893,37 @@ mod tests {
     }
 
     // ── detect_source_type ────────────────────────────────────────────────
+
+    #[test]
+    fn test_codeload_real_version_codename_not_template_suffix() {
+        // libndpi regression: PKG_REAL_VERSION=6.1-qubitowl (upstream codename),
+        // PKG_VERSION is the apk-safe mangled "6.1".  The codeload ref expands to
+        // the REAL version verbatim, so the template must be Plain — detecting
+        // Custom("${VERSION}-qubitowl") would treat the upstream codename as a
+        // fixed template suffix and extract truncated versions from every tag.
+        let mut vars = HashMap::new();
+        vars.insert("PKG_REAL_VERSION".to_string(), "6.1-qubitowl".to_string());
+        vars.insert(
+            "PKG_VERSION".to_string(),
+            "$(firstword $(subst -, ,$(PKG_REAL_VERSION)))".to_string(),
+        );
+        let st = detect_source_type(
+            "https://codeload.github.com/ntop/nDPI/tar.gz/6.1-qubitowl",
+            "6.1",
+            "libndpi",
+            &vars,
+        );
+        match st {
+            SourceType::GitHubRelease { tag_template, .. } => {
+                assert!(
+                    matches!(tag_template, TagTemplate::Plain),
+                    "expected Plain template, got {:?}",
+                    tag_template
+                );
+            }
+            other => panic!("expected GitHubRelease, got {:?}", other),
+        }
+    }
 
     #[test]
     fn test_github_release_v_prefix() {

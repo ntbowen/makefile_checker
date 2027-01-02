@@ -179,8 +179,29 @@ source-type special cases:
   Transformation rules (`src/apk_version.rs`): prerelease keywords
   `-alpha`/`-beta`/`-rc`/`-pre` map to apk's native prerelease suffixes
   (`-beta.6` → `_beta6`, folding the dot), which sort before the bare release;
-  non-prerelease hyphens become dots (`6.12.20-2.0.0` → `6.12.20.2.0.0`) so
-  they sort after.  The transformation is also applied as a repair when the
+  non-prerelease hyphens followed by DIGITS become dots
+  (`6.12.20-2.0.0` → `6.12.20.2.0.0`) so they sort after; hyphens followed
+  by LETTERS are upstream codename suffixes (nDPI `6.1-qubitowl`) that
+  apk's grammar cannot encode AT ALL — verified against apk mkpkg: apk
+  accepts at most ONE letter attached directly to digits (`6.1a` valid,
+  `6.1ab` invalid) and rejects dot-separated alphabetic components
+  (`6.1.qubitowl` invalid).  Codename suffixes must be STRIPPED:
+  `$(firstword $(subst -, ,$(PKG_REAL_VERSION)))` — ordering is preserved
+  because the numeric prefix itself increments across releases.  The dot
+  mapping of an alphabetic suffix produces an unbuildable package exactly
+  like the original hyphenated version (libndpi production failure,
+  0.1.128).  Template-detection pitfall (fixed 0.1.129): once the split
+  is in place, the codeload ref expands to the REAL version verbatim
+  while PKG_VERSION is the mangled short form — naive pkg_version-based
+  detection misfires, treating the upstream codename as a fixed template
+  suffix (Custom("${VERSION}-qubitowl")) and then extracting TRUNCATED
+  versions from every upstream tag (latest=6.1 instead of 6.1-qubitowl,
+  plus phantom outdated=true since a bare version sorts newer than its
+  semver-prerelease-looking codename form).  detect_tag_template_with_vars
+  therefore applies exact-match precedence: a ref that expands verbatim
+  to an alternate VERSION variable (e.g. PKG_REAL_VERSION) is Plain,
+  regardless of what pkg_version-based detection produces.  The
+  transformation is also applied as a repair when the
   package is up-to-date but its literal PKG_VERSION is itself apk-invalid —
   such a Makefile cannot build at all.  Verified byte-identical against the
   maintainer-fixed net/sing-box Makefile.  Also applied to 3proxy
