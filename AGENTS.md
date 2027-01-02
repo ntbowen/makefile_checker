@@ -253,6 +253,11 @@ source-type special cases:
   download_and_hash_openwrt and flags mismatches.  Correct mirror hash for
   `release-0.72` (custom tag template `release-${VERSION}`):
   `1eb2ccf4bb9a63d187000f00c25fae54379243925cbbf15294f373cae9a7c703`.
+- `c-ares`: release ships `.intoto.jsonl` attestation sidecars in addition
+  to `.asc` — yet another sidecar family exact-name matching must reject.
+  Correct uploaded-asset `c-ares-1.34.9.tar.gz` SHA-256
+  `9364b70a12eb59a06830fb488d9357f90100dff0d98b23ea3593a183d43e6f2f`
+  (API digest = download measurement = checker retrieval).
 - `tailscale` phantom false positive (fixed): the probe URL was built from
   the normalised source_urls (trailing '?' stripped) producing a bogus
   ".../v1.107.0-pre/tailscale-...tar.gz" directory path → 404 → false phantom

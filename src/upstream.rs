@@ -6746,6 +6746,29 @@ mod tests {
 
     #[tokio::test]
     #[ignore]
+    async fn test_integration_cares_probe() {
+        use crate::makefile_parser::parse_makefile;
+        use std::path::Path;
+        let path = Path::new("/home/zag/OpenWrt/package/zagwrt/master/packages/libs/c-ares/Makefile");
+        if !path.exists() { return; }
+        let parsed = parse_makefile(path).unwrap().unwrap();
+        let cfg = crate::config::Config::load();
+        let checker = UpstreamChecker::new(cfg.github_token.as_deref(), 60, 1).unwrap();
+        let rule = PkgRule::default();
+        let info = checker.check(&parsed, &rule).await;
+        eprintln!("cares latest={:?} tag={:?} hash={:?} err={:?} outdated={:?} backend={} mismatch={:?}",
+            info.latest_version, info.latest_tag, info.latest_hash_sha256, info.check_error,
+            info.is_outdated, info.source_backend, info.hash_mismatch);        assert_eq!(info.latest_version.as_deref(), Some("1.34.9"));
+        assert_eq!(info.is_outdated, Some(false));
+        assert_eq!(
+            info.latest_hash_sha256.as_deref(),
+            Some("9364b70a12eb59a06830fb488d9357f90100dff0d98b23ea3593a183d43e6f2f"),
+        );
+        assert_eq!(info.hash_mismatch, Some(true));
+    }
+
+    #[tokio::test]
+    #[ignore]
     async fn test_integration_redsocks2_probe() {
         use crate::makefile_parser::parse_makefile;
         use std::path::Path;
