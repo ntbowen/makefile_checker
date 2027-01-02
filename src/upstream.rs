@@ -866,7 +866,31 @@ impl UpstreamChecker {
         };
         // PKG_HASH verification: only when NOT outdated (current tarball)
         if info.is_outdated == Some(false) {
-            if let Some(pkg_hash) = &parsed.pkg_hash {
+            let proto_is_git = parsed.raw_vars.get("PKG_SOURCE_PROTO")
+                .map(|v| crate::makefile_parser::expand_vars(v, &parsed.raw_vars) == "git")
+                .unwrap_or(false);
+            if proto_is_git {
+                // git-proto packages carry no PKG_HASH artifact at all: their
+                // artifact is the reproducible mirror tarball whose digest lives
+                // in PKG_MIRROR_HASH.  Verify by regenerating that tarball with
+                // the exact DownloadMethod/rawgit pipeline — same bytes OpenWrt
+                // itself would produce — and comparing against the declared hash.
+                let mirror_hash = parsed.raw_vars.get("PKG_MIRROR_HASH")
+                    .map(|v| crate::makefile_parser::expand_vars(v, &parsed.raw_vars))
+                    .filter(|v| !v.is_empty());
+                if let Some(expected) = mirror_hash {
+                    if let Ok(digest) = self.download_and_hash_openwrt(
+                        parsed, &parsed.pkg_version, None, None,
+                    ).await {
+                        let exp = expected.trim().to_lowercase();
+                        let exp = exp.trim_start_matches("sha256:");
+                        info.hash_mismatch = Some(digest != exp);
+                        if info.latest_hash_sha256.is_none() {
+                            info.latest_hash_sha256 = Some(digest);
+                        }
+                    }
+                }
+            } else if let Some(pkg_hash) = &parsed.pkg_hash {
                 if let Ok((mismatch, digest)) = self.verify_hash(parsed, pkg_hash).await {
                     info.hash_mismatch = Some(mismatch);
                     // The verified digest describes the exact artifact at the
@@ -6718,6 +6742,33 @@ mod tests {
         assert_eq!(info.is_outdated, Some(true));
         assert_eq!(info.write_pkg_real_version.as_deref(), Some("154.0.8037.49-5"));
         assert!(info.write_pkg_version.is_none());
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_integration_redsocks2_probe() {
+        use crate::makefile_parser::parse_makefile;
+        use std::path::Path;
+        let path = Path::new("/home/zag/OpenWrt/package/zagwrt/master/packages/net/redsocks2/Makefile");
+        if !path.exists() { return; }
+        let parsed = parse_makefile(path).unwrap().unwrap();
+        eprintln!("redsocks2 source_type={:?} version={:?} file={:?} mirror_hash={:?}",
+            parsed.source_type, parsed.pkg_version, parsed.source_file,
+            parsed.raw_vars.get("PKG_MIRROR_HASH"));
+        let cfg = crate::config::Config::load();
+        let checker = UpstreamChecker::new(cfg.github_token.as_deref(), 60, 1).unwrap();
+        let rule = PkgRule::default();
+        let info = checker.check(&parsed, &rule).await;
+        eprintln!("redsocks2 latest={:?} tag={:?} hash={:?} err={:?} outdated={:?} backend={} mismatch={:?}",
+            info.latest_version, info.latest_tag, info.latest_hash_sha256, info.check_error,
+            info.is_outdated, info.source_backend, info.hash_mismatch);
+        // The not-outdated verify path must reproduce the mirror tarball and
+        // flag the wrong PKG_MIRROR_HASH automatically (0.1.126+).
+        assert_eq!(info.hash_mismatch, Some(true));
+        assert_eq!(
+            info.latest_hash_sha256.as_deref(),
+            Some("1eb2ccf4bb9a63d187000f00c25fae54379243925cbbf15294f373cae9a7c703"),
+        );
     }
 
     #[tokio::test]

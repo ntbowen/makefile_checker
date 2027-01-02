@@ -243,6 +243,16 @@ source-type special cases:
   `38ef6ca7a236d5dd2c7a23e488358bd4b516d7b023bffd85690a0a019a1c2c5c`.
   Chromium-style four-component versions with a hyphenated patch revision
   (`148.0.7778.96-5`) compare correctly under numeric component ordering.
+- `redsocks2` / git-proto mirror-hash verification: PKG_SOURCE_PROTO:=git
+  packages have no downloadable artifact — their "artifact" is the
+  reproducible mirror tarball OpenWrt generates via DownloadMethod/rawgit
+  (clone → checkout → git archive → deterministic metadata → compress), and
+  its digest lives in PKG_MIRROR_HASH, not PKG_HASH.  The not-outdated verify
+  path originally only looked at PKG_HASH and therefore never validated these
+  packages at all; since 0.1.126 it regenerates the tarball through
+  download_and_hash_openwrt and flags mismatches.  Correct mirror hash for
+  `release-0.72` (custom tag template `release-${VERSION}`):
+  `1eb2ccf4bb9a63d187000f00c25fae54379243925cbbf15294f373cae9a7c703`.
 - `tailscale` phantom false positive (fixed): the probe URL was built from
   the normalised source_urls (trailing '?' stripped) producing a bogus
   ".../v1.107.0-pre/tailscale-...tar.gz" directory path → 404 → false phantom
